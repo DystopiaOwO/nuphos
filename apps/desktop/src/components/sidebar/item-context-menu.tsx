@@ -28,6 +28,7 @@ import { toast } from '../ui/toast'
 
 import { groupPhotoMenuItems } from './group-photo-change'
 import { canBecomeBot } from './make-bot'
+import { rebirthBotMenuItems } from './rebirth-bot-confirm'
 
 import type { Item, ItemMenuRequest } from './types'
 import type { SidebarFavorite } from '../../lib/sidebarFavorites'
@@ -45,6 +46,7 @@ export function SidebarItemContextMenu({
   unlinkChat,
   renameChat,
   changeGroupPhoto,
+  confirmRebirthBot,
 }: {
   menu: ItemMenuRequest
   teamId: string
@@ -58,6 +60,7 @@ export function SidebarItemContextMenu({
   confirmLeaveTask: (sessionId: string) => void
   unlinkChat: (sessionId: string) => Promise<void>
   changeGroupPhoto: Parameters<typeof groupPhotoMenuItems>[2]
+  confirmRebirthBot: Parameters<typeof rebirthBotMenuItems>[3]
 }) {
   // A Bot's channel shares its pin controls with the Bot row.
   const channel = menu.item.channel === true
@@ -133,12 +136,9 @@ export function SidebarItemContextMenu({
                             label: t('Change avatar'),
                             icon: SmilePlus,
                             onSelect: () =>
-                              openChangeBotAvatar({
-                                teamId,
-                                botId,
-                                title: menu.item.label,
-                              }),
+                              openChangeBotAvatar({ teamId, botId, title: menu.item.label }),
                           },
+                          ...rebirthBotMenuItems(menu.item, teamId, botId, confirmRebirthBot),
                         ]
                       : []),
                     ...(noun === 'chat'
