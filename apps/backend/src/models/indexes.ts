@@ -61,10 +61,10 @@ import { ensureBoardIndexes } from '@/models/boards'
 import { setupCoreIndexes } from '@/models/indexes-core'
 import { agentInstructions } from '@/models/instructions'
 import { ensureMonidIndexes } from '@/models/monid'
+import { teamRuntimeDefaults } from '@/models/runtime-defaults'
 import {
   teamHomeLayouts,
   teamInvitations,
-  teamRuntimeDefaults,
   teamRuntimeFallbacks,
   userTeamSidebarFavorites,
 } from '@/models/team'

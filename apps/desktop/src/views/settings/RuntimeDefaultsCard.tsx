@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 
 import { api } from '../../api'
 import { Button } from '../../components/ui/button'
+import { AppSelect } from '../../components/ui/select'
 import { toast } from '../../components/ui/toast'
 import { UiIcon } from '../../components/ui/ui-icon'
 import { t } from '../../i18n'
@@ -14,7 +15,6 @@ import type { AtlasTeam, RuntimeDefaultsConfig } from '../../types'
 import type { FormEvent } from 'react'
 
 const PROVIDER_OPTIONS = [
-  { value: '*', label: 'All runtimes (fallback)' },
   { value: 'antigravity', label: 'Antigravity' },
   { value: 'claude-code', label: 'Claude Code' },
   { value: 'codex', label: 'Codex' },
@@ -69,8 +69,8 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
   const current = saved[provider] ?? {}
   const trimmedModel = model.trim()
   const trimmedEffort = effort.trim()
-  const dirty =
-    trimmedModel !== (current.model ?? '') || trimmedEffort !== (current.effort ?? '')
+  const dirty = trimmedModel !== (current.model ?? '') || trimmedEffort !== (current.effort ?? '')
+  const providerOptions = [{ value: '*', label: t('All runtimes (fallback)') }, ...PROVIDER_OPTIONS]
 
   async function save(e: FormEvent) {
     e.preventDefault()
@@ -121,18 +121,13 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
         </div>
 
         <Field label={t('Runtime')}>
-          <select
+          <AppSelect
             value={provider}
-            onChange={(e) => setProvider(e.target.value)}
+            onValueChange={setProvider}
+            options={providerOptions}
             disabled={!loaded || saving}
-            className={inputClasses}
-          >
-            {PROVIDER_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {t(option.label)}
-              </option>
-            ))}
-          </select>
+            triggerClassName="w-full"
+          />
         </Field>
 
         <Field label={t('Model')}>
