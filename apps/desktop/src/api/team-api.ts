@@ -92,6 +92,12 @@ export const teamApi = {
   atlasGetRuntimeFallback: (teamId: string) => window.api.atlasGetRuntimeFallback(teamId),
   atlasPutRuntimeFallback: (teamId: string, runtimeId: string, fallbackRuntimeId: string | null) =>
     window.api.atlasPutRuntimeFallback(teamId, runtimeId, fallbackRuntimeId),
+  atlasGetRuntimeDefaults: (teamId: string) => window.api.atlasGetRuntimeDefaults(teamId),
+  atlasPutRuntimeDefaults: (
+    teamId: string,
+    provider: string,
+    defaults: { model?: string; effort?: string; fast?: string },
+  ) => window.api.atlasPutRuntimeDefaults(teamId, provider, defaults),
   atlasGetTeamActivity: (teamId: string, range: TeamActivityRange) =>
     window.api.atlasGetTeamActivity(teamId, range),
   atlasGetAgentStats: (teamId: string, query: AgentStatsQuery) =>

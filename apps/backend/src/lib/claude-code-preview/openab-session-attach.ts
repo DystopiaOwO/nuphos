@@ -10,6 +10,7 @@ import { logEvent } from '@/lib/observability'
 import { assertConversationRuntimeAvailable } from './runtime-portability-store'
 import { storedPick } from './session-config-options'
 import { workspaceDirectory } from './session-context'
+import { mergeRuntimeDefaults, resolveTeamRuntimeDefaults } from './team-runtime-defaults'
 import { RUNTIME_CWD } from './team-openab-runtime'
 
 import type { AcpHttpMcpServer } from './openab-acp-client'
@@ -47,7 +48,11 @@ export async function attachOpenAbSession(
     { sessionId: conversationId, teamId },
     { projection: { initialSessionConfig: 1, workspace: 1 } },
   )
-  const defaults = (stored ? storedPick(stored) : conversation?.initialSessionConfig) ?? {}
+  const provider = runtime?.provider ?? endpoint.provider
+  const teamDefaults = stored ? {} : await resolveTeamRuntimeDefaults(teamId, provider)
+  const defaults = stored
+    ? storedPick(stored)
+    : mergeRuntimeDefaults(teamDefaults, conversation?.initialSessionConfig)
   const workingDirectory = workspaceDirectory(conversation, endpoint.runtimeId)
   const sessionRuntime = { ...runtime, defaults, ...(workingDirectory && { workingDirectory }) }
 

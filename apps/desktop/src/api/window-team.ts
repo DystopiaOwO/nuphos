@@ -41,7 +41,9 @@ import type {
   TeamRole,
   HomeLayout,
   HomeLayouts,
+  RuntimeDefaultsConfig,
   RuntimeFallback,
+  TeamRuntimeDefaultsResponse,
   TeamActivity,
   TeamActivityRange,
   AgentStats,
@@ -167,6 +169,12 @@ export type WindowTeamApi = {
     runtimeId: string,
     fallbackRuntimeId: string | null,
   ): Promise<unknown>
+  atlasGetRuntimeDefaults(teamId: string): Promise<TeamRuntimeDefaultsResponse>
+  atlasPutRuntimeDefaults(
+    teamId: string,
+    provider: string,
+    defaults: RuntimeDefaultsConfig,
+  ): Promise<{ provider: string; defaults: RuntimeDefaultsConfig | null }>
   atlasGetTeamActivity(teamId: string, range: TeamActivityRange): Promise<TeamActivity>
   atlasGetAgentStats(teamId: string, query: AgentStatsQuery): Promise<AgentStats>
   atlasQueryTeamUsage(teamId: string, query: TeamUsageQuery): Promise<TeamUsageAnswer>
