@@ -5383,6 +5383,7 @@
   "Use cluster": "Usar clúster",
   "Use in task": "Usar en la tarea",
   "Use lowercase letters, digits and dashes — the name becomes a kubectl context.": "Usa minúsculas, dígitos y guiones: el nombre se convierte en un contexto de kubectl.",
+  "Use runtime default": "Usar el valor predeterminado del runtime",
   "Use the Nuphos logo as its icon:": "Usa el logotipo de Nuphos como ícono:",
   "Use the Open thread button to reply.": "Usa el botón Abrir hilo para responder.",
   "Use the email you sign in to Upstash with; the API authenticates as {auth}.": "Usa el correo con el que inicias sesión en Upstash; la API se autentica como {auth}.",

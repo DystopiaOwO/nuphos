@@ -6,11 +6,19 @@ import { Button } from '../../components/ui/button'
 import { AppSelect } from '../../components/ui/select'
 import { toast } from '../../components/ui/toast'
 import { UiIcon } from '../../components/ui/ui-icon'
+import { useRuntimeInstances } from '../../hooks/useRuntimeInstances'
 import { t } from '../../i18n'
 
+import {
+  buildSelectOptions,
+  pickRuntimeForProvider,
+  useProviderModelConfig,
+} from './runtimeDefaultOptions'
 import { AdminOnlyHint, Field } from './shared'
 import { inputClasses } from './styles'
 
+import type { SessionConfigOption } from '../../api/session-config-types'
+import type { AppSelectOption } from '../../components/ui/select'
 import type { AtlasTeam, RuntimeDefaultsConfig } from '../../types'
 import type { FormEvent } from 'react'
 
@@ -25,7 +33,48 @@ const PROVIDER_OPTIONS = [
   { value: 'pi', label: 'Pi' },
 ] as const
 
-const EFFORT_SUGGESTIONS = ['low', 'medium', 'high', 'xhigh'] as const
+function ModelFieldInput({
+  value,
+  trimmedValue,
+  modelOptions,
+  selectOptions,
+  defaultLabel,
+  disabled,
+  onChange,
+}: {
+  value: string
+  trimmedValue: string
+  modelOptions: SessionConfigOption['options']
+  selectOptions: AppSelectOption[]
+  defaultLabel: string
+  disabled: boolean
+  onChange: (value: string) => void
+}) {
+  if (modelOptions.length > 0) {
+    return (
+      <AppSelect
+        value={trimmedValue}
+        onValueChange={onChange}
+        options={selectOptions}
+        placeholder={defaultLabel}
+        disabled={disabled}
+        triggerClassName="w-full"
+      />
+    )
+  }
+
+  return (
+    <input
+      type="text"
+      maxLength={500}
+      value={value}
+      disabled={disabled}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={t('Leave blank for runtime default')}
+      className={inputClasses}
+    />
+  )
+}
 
 /** Team default model and thinking effort for new conversations and Bots. */
 export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
@@ -38,6 +87,7 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
   )
   const [saving, setSaving] = useState(false)
   const loaded = loadedTeamId === team.id
+  const { instances } = useRuntimeInstances(team.id)
 
   useEffect(() => {
     let active = true
@@ -70,6 +120,15 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
   const trimmedEffort = effort.trim()
   const dirty = trimmedModel !== (current.model ?? '') || trimmedEffort !== (current.effort ?? '')
   const providerOptions = [{ value: '*', label: t('All runtimes (fallback)') }, ...PROVIDER_OPTIONS]
+  const defaultLabel = t('Use runtime default')
+  const selectedRuntime = pickRuntimeForProvider(instances, provider)
+  const { modelOptions, effortOptions } = useProviderModelConfig(
+    team.id,
+    selectedRuntime?.id,
+    trimmedModel,
+  )
+  const modelSelectOptions = buildSelectOptions(modelOptions, trimmedModel, defaultLabel)
+  const effortSelectOptions = buildSelectOptions(effortOptions, trimmedEffort, defaultLabel)
 
   async function save(e: FormEvent) {
     e.preventDefault()
@@ -131,33 +190,26 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
         </Field>
 
         <Field label={t('Model')}>
-          <input
-            type="text"
-            maxLength={500}
+          <ModelFieldInput
             value={model}
+            trimmedValue={trimmedModel}
+            modelOptions={modelOptions}
+            selectOptions={modelSelectOptions}
+            defaultLabel={defaultLabel}
             disabled={!isAdmin || !loaded || saving}
-            onChange={(e) => setModel(e.target.value)}
-            placeholder={t('Leave blank for runtime default')}
-            className={inputClasses}
+            onChange={setModel}
           />
         </Field>
 
         <Field label={t('Thinking effort')}>
-          <input
-            type="text"
-            list="runtime-default-effort-options"
-            maxLength={100}
-            value={effort}
+          <AppSelect
+            value={trimmedEffort}
+            onValueChange={setEffort}
+            options={effortSelectOptions}
+            placeholder={defaultLabel}
             disabled={!isAdmin || !loaded || saving}
-            onChange={(e) => setEffort(e.target.value)}
-            placeholder={t('Leave blank for runtime default')}
-            className={inputClasses}
+            triggerClassName="w-full"
           />
-          <datalist id="runtime-default-effort-options">
-            {EFFORT_SUGGESTIONS.map((value) => (
-              <option key={value} value={value} />
-            ))}
-          </datalist>
         </Field>
 
         {isAdmin && (

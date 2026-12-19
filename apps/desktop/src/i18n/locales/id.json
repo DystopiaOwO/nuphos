@@ -5383,6 +5383,7 @@
   "Use cluster": "Gunakan klaster",
   "Use in task": "Gunakan di tugas",
   "Use lowercase letters, digits and dashes — the name becomes a kubectl context.": "Gunakan huruf kecil, angka, dan tanda hubung — nama ini menjadi konteks kubectl.",
+  "Use runtime default": "Gunakan bawaan runtime",
   "Use the Nuphos logo as its icon:": "Gunakan logo Nuphos sebagai ikonnya:",
   "Use the Open thread button to reply.": "Gunakan tombol Buka thread untuk membalas.",
   "Use the email you sign in to Upstash with; the API authenticates as {auth}.": "Gunakan email yang Anda pakai untuk masuk ke Upstash; API mengautentikasi sebagai {auth}.",
