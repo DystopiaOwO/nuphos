@@ -51,6 +51,7 @@ export const queryKeys = {
   runtimeMetrics: (teamId: string, runtimeId: string, hours: number) =>
     [...queryKeys.team(teamId), 'runtime-metrics', runtimeId, hours] as const,
   runtimeFallback: (teamId: string) => [...queryKeys.team(teamId), 'runtime-fallback'] as const,
+  runtimeDefaults: (teamId: string) => [...queryKeys.team(teamId), 'runtime-defaults'] as const,
   iamPermissions: (teamId: string, provider: string, id: string, principal = '') =>
     [...queryKeys.team(teamId), 'iam', provider, id, principal] as const,
   audit: (teamId: string, ...filters: (string | boolean)[]) =>
