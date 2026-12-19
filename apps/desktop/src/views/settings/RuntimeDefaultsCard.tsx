@@ -31,26 +31,28 @@ const EFFORT_SUGGESTIONS = ['low', 'medium', 'high', 'xhigh'] as const
 export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
   const isAdmin = team.role === 'ADMINISTRATOR'
   const [saved, setSaved] = useState<Record<string, RuntimeDefaultsConfig>>({})
-  const [loaded, setLoaded] = useState(false)
+  const [loadedTeamId, setLoadedTeamId] = useState<string | null>(null)
   const [provider, setProvider] = useState<string>('antigravity')
-  const [model, setModel] = useState('')
-  const [effort, setEffort] = useState('')
+  const [draft, setDraft] = useState<{ provider: string; model: string; effort: string } | null>(
+    null,
+  )
   const [saving, setSaving] = useState(false)
+  const loaded = loadedTeamId === team.id
 
   useEffect(() => {
     let active = true
 
-    setLoaded(false)
     api
       .atlasGetRuntimeDefaults(team.id)
       .then((res) => {
         if (!active) return
         setSaved(res.defaults ?? {})
-        setLoaded(true)
+        setDraft(null)
+        setLoadedTeamId(team.id)
       })
       .catch((err) => {
         if (!active) return
-        setLoaded(true)
+        setLoadedTeamId(team.id)
         toast.apiError(t('Could not load default model settings'), err)
       })
 
@@ -59,14 +61,11 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
     }
   }, [team.id])
 
-  useEffect(() => {
-    const current = saved[provider]
-
-    setModel(current?.model ?? '')
-    setEffort(current?.effort ?? '')
-  }, [provider, saved])
-
   const current = saved[provider] ?? {}
+  const model = draft?.provider === provider ? draft.model : (current.model ?? '')
+  const effort = draft?.provider === provider ? draft.effort : (current.effort ?? '')
+  const setModel = (value: string) => setDraft({ provider, model: value, effort })
+  const setEffort = (value: string) => setDraft({ provider, model, effort: value })
   const trimmedModel = model.trim()
   const trimmedEffort = effort.trim()
   const dirty = trimmedModel !== (current.model ?? '') || trimmedEffort !== (current.effort ?? '')
@@ -92,6 +91,7 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
 
         return copy
       })
+      setDraft(null)
       toast.success(res.defaults ? t('Default model updated') : t('Default model cleared'))
     } catch (err) {
       toast.apiError(t('Could not update default model settings'), err)
@@ -169,8 +169,7 @@ export function RuntimeDefaultsCard({ team }: { team: AtlasTeam }) {
                 type="button"
                 disabled={saving}
                 onClick={() => {
-                  setModel('')
-                  setEffort('')
+                  setDraft({ provider, model: '', effort: '' })
                 }}
               >
                 {t('Clear')}
