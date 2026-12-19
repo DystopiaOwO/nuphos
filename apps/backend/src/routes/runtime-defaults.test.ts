@@ -1,18 +1,22 @@
-import { beforeEach, expect, mock, test } from 'bun:test'
+import { beforeEach, expect, test } from 'bun:test'
 import { Hono } from 'hono'
 
 import { AppError } from '@/lib/errors'
+import { useModels } from '@/lib/test/doubles/models'
+import { runtimeDefaultsRoutes } from '@/routes/runtime-defaults'
 
 import type { TeamAuthVariables } from '@/middleware/auth'
 
 const saved = new Map<string, { model?: string; effort?: string; fast?: string }>()
 let role: TeamAuthVariables['teamRole'] = 'ADMINISTRATOR'
 
-mock.module('@/models', () => ({
-  teamRuntimeDefaults: () => ({
+useModels({
+  teamRuntimeDefaults: (() => ({
     find: () => ({
       toArray: () =>
-        Promise.resolve([...saved.entries()].map(([provider, defaults]) => ({ provider, defaults }))),
+        Promise.resolve(
+          [...saved.entries()].map(([provider, defaults]) => ({ provider, defaults })),
+        ),
     }),
     updateOne: (
       { provider }: { provider: string },
@@ -27,10 +31,8 @@ mock.module('@/models', () => ({
 
       return Promise.resolve()
     },
-  }),
-}))
-
-const { runtimeDefaultsRoutes } = await import('@/routes/runtime-defaults')
+  })) as never,
+})
 
 const TEAM = '650000000000000000000001'
 const app = new Hono<{ Variables: TeamAuthVariables }>()

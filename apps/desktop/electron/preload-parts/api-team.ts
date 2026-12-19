@@ -44,13 +44,6 @@ export const teamApi = {
     ipcRenderer.invoke('atlas:getRuntimeFallback', teamId),
   atlasPutRuntimeFallback: (teamId: string, runtimeId: string, fallbackRuntimeId: string | null) =>
     ipcRenderer.invoke('atlas:putRuntimeFallback', teamId, runtimeId, fallbackRuntimeId),
-  atlasGetRuntimeDefaults: (teamId: string) =>
-    ipcRenderer.invoke('atlas:getRuntimeDefaults', teamId),
-  atlasPutRuntimeDefaults: (
-    teamId: string,
-    provider: string,
-    defaults: { model?: string; effort?: string; fast?: string },
-  ) => ipcRenderer.invoke('atlas:putRuntimeDefaults', teamId, provider, defaults),
   atlasGetTeamActivity: (teamId: string, range: string) =>
     ipcRenderer.invoke('atlas:getTeamActivity', teamId, range),
   atlasGetAgentStats: (teamId: string, query: { range: string; scope: string; timeZone: string }) =>

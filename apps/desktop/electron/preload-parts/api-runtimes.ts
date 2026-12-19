@@ -61,4 +61,11 @@ export const runtimeApi = {
     ipcRenderer.invoke('atlas:getRuntimeInstanceStatus', teamId, runtimeId, wake),
   atlasGetRuntimeInstanceMetrics: (teamId: string, runtimeId: string, hours: number) =>
     ipcRenderer.invoke('atlas:getRuntimeInstanceMetrics', teamId, runtimeId, hours),
+  atlasGetRuntimeDefaults: (teamId: string) =>
+    ipcRenderer.invoke('atlas:getRuntimeDefaults', teamId),
+  atlasPutRuntimeDefaults: (
+    teamId: string,
+    provider: string,
+    defaults: { model?: string; effort?: string; fast?: string },
+  ) => ipcRenderer.invoke('atlas:putRuntimeDefaults', teamId, provider, defaults),
 }

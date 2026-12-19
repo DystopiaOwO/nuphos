@@ -70,4 +70,17 @@ export type WindowSessionAccessApi = {
     persona?: string,
     teamId?: string,
   ): Promise<{ current: string | null; instructions?: string }>
+  agentRebirthBot(
+    sessionId: string,
+    teamId?: string,
+  ): Promise<{
+    sessionId: string
+    title: string
+    avatar: string
+    avatarBackground?: string
+    public: boolean
+    archivedSessionId: string
+    copiedMemories: number
+    summaryCarriedOver: boolean
+  }>
 }

@@ -1,5 +1,14 @@
-import { beforeEach, expect, mock, test } from 'bun:test'
+import { beforeEach, expect, test } from 'bun:test'
 import { ObjectId } from 'mongodb'
+
+import { useModels } from '@/lib/test/doubles/models'
+
+import {
+  compactRuntimeDefaults,
+  listTeamRuntimeDefaults,
+  mergeRuntimeDefaults,
+  resolveTeamRuntimeDefaults,
+} from './team-runtime-defaults'
 
 type Row = {
   teamId: ObjectId
@@ -9,8 +18,8 @@ type Row = {
 
 let rows: Row[] = []
 
-mock.module('@/models', () => ({
-  teamRuntimeDefaults: () => ({
+useModels({
+  teamRuntimeDefaults: (() => ({
     find: (query: { teamId: ObjectId; provider?: { $in: string[] } }) => ({
       toArray: () =>
         Promise.resolve(
@@ -21,15 +30,8 @@ mock.module('@/models', () => ({
           ),
         ),
     }),
-  }),
-}))
-
-const {
-  compactRuntimeDefaults,
-  listTeamRuntimeDefaults,
-  mergeRuntimeDefaults,
-  resolveTeamRuntimeDefaults,
-} = await import('./team-runtime-defaults')
+  })) as never,
+})
 
 const TEAM = new ObjectId('650000000000000000000001')
 
@@ -38,11 +40,13 @@ beforeEach(() => {
 })
 
 test('compactRuntimeDefaults strips empty and whitespace values', () => {
-  expect(compactRuntimeDefaults({ model: '  gemini-helium  ', effort: '   ', fast: 'on' })).toEqual({
-    model: 'gemini-helium',
-    fast: 'on',
-  })
-  expect(compactRuntimeDefaults(undefined)).toEqual({})
+  expect(compactRuntimeDefaults({ model: '  gemini-helium  ', effort: '   ', fast: 'on' })).toEqual(
+    {
+      model: 'gemini-helium',
+      fast: 'on',
+    },
+  )
+  expect(compactRuntimeDefaults()).toEqual({})
 })
 
 test('mergeRuntimeDefaults applies team defaults underneath explicit picks', () => {
@@ -52,7 +56,7 @@ test('mergeRuntimeDefaults applies team defaults underneath explicit picks', () 
     model: 'gemini-helium',
     effort: 'high',
   })
-  expect(mergeRuntimeDefaults({ model: 'gemini-helium', effort: 'medium' }, undefined)).toEqual({
+  expect(mergeRuntimeDefaults({ model: 'gemini-helium', effort: 'medium' })).toEqual({
     model: 'gemini-helium',
     effort: 'medium',
   })
@@ -79,7 +83,11 @@ test('resolveTeamRuntimeDefaults returns empty object for non-ObjectId team ids'
 
 test('listTeamRuntimeDefaults returns saved entries keyed by provider', async () => {
   rows = [
-    { teamId: TEAM, provider: 'antigravity', defaults: { model: 'gemini-helium', effort: 'medium' } },
+    {
+      teamId: TEAM,
+      provider: 'antigravity',
+      defaults: { model: 'gemini-helium', effort: 'medium' },
+    },
   ]
   expect(await listTeamRuntimeDefaults(TEAM.toHexString())).toEqual({
     antigravity: { model: 'gemini-helium', effort: 'medium' },

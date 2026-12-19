@@ -152,25 +152,6 @@ export async function putRuntimeFallback(
   )
 }
 
-/** Team default model settings (`model`, `effort`, `fast`), keyed by provider or `*`. */
-export async function getRuntimeDefaults(teamId: string): Promise<unknown> {
-  return call('GET', `/teams/${encodeURIComponent(teamId)}/runtime-defaults`)
-}
-
-/** An empty object clears the provider's default model settings. */
-export async function putRuntimeDefaults(
-  teamId: string,
-  provider: string,
-  defaults: { model?: string; effort?: string; fast?: string },
-): Promise<unknown> {
-  return call(
-    'PUT',
-    `/teams/${encodeURIComponent(teamId)}/runtime-defaults/${encodeURIComponent(provider)}`,
-    defaults,
-    { retry: false },
-  )
-}
-
 export async function getHomeLayout(teamId: string): Promise<unknown> {
   return call('GET', `/teams/${encodeURIComponent(teamId)}/home-layout`)
 }
