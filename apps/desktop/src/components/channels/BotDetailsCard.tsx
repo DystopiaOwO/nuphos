@@ -3,12 +3,8 @@ import { Loader2, Monitor, Pencil, RefreshCw, X } from 'lucide-react'
 import { useState } from 'react'
 
 import { api } from '../../api'
-import { openInApp } from '../../app/workspace/openInApp'
 import { openSessionDesktop } from '../../app/workspace/openSessionDesktop'
 import { t } from '../../i18n'
-import { receiveAgentAvatars } from '../../lib/agentAvatarChoices'
-import { emptyNavigation, pageLocationForNavigation } from '../../lib/appRoutes'
-import { announceChatArchived } from '../../lib/chatArchiveEvents'
 import { AgentAvatar } from '../agent/AgentAvatar'
 import { EditBotDialog } from '../agent/EditBotDialog'
 import { AgentProviderIcon } from '../agent/panel/icons'
@@ -18,12 +14,12 @@ import { Button } from '../ui/button'
 import { IconButton } from '../ui/icon-button'
 import { toast } from '../ui/toast'
 
-import { createBotChannel } from './botChannel'
+import { rebirthBot } from './rebirthBot'
 
 import type { AgentFace } from '../../api/agent-types'
 import type { RuntimeControl } from '../agent/panel/RuntimeSelector'
 
-function RebirthBotModal({
+export function RebirthBotModal({
   title,
   busy,
   onCancel,
@@ -106,19 +102,8 @@ export function BotDetailsCard({
     if (rebirthing) return
     setRebirthing(true)
     try {
-      const startedAt = Date.now()
-      const reborn = await api.agentRebirthBot(bot, teamId)
-
-      receiveAgentAvatars([reborn], startedAt)
-      announceChatArchived({ sessionId: bot, teamId })
-      const chatId = await createBotChannel(teamId, reborn.sessionId)
-
+      await rebirthBot(teamId, bot)
       setConfirmRebirth(false)
-      openInApp(
-        pageLocationForNavigation(
-          emptyNavigation({ kind: 'team', teamId }, 'team.agent', { agentSessionId: chatId }),
-        ).href,
-      )
     } catch (error) {
       toast.apiError(t('Could not rebirth Bot'), error)
     } finally {

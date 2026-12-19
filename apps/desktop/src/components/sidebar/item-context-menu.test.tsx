@@ -60,6 +60,9 @@ function menuFor(row: Partial<AgentConversation>): MenuItem[] {
     changeGroupPhoto: (chat) => {
       calls.push(`change photo ${JSON.stringify(chat)}`)
     },
+    confirmRebirthBot: (target) => {
+      calls.push(`confirm rebirth ${JSON.stringify(target)}`)
+    },
   }) as ReactElement<{ items: MenuItem[] }>
 
   return element.props.items
@@ -152,4 +155,40 @@ test("only the owner changes a group chat's photo, as in its header, and never a
 
   assert.ok(!bot.includes('Change photo'))
   assert.ok(bot.includes('Change avatar'))
+})
+
+test('an owned Bot offers Rebirth Bot from its menu and asks before rebirthing', () => {
+  const items = menuFor({ avatar: '05-rembrandt', isOwner: true })
+  const rebirth = items.find((item) => item.key === 'rebirth')
+
+  assert.equal(rebirth?.label, 'Rebirth Bot')
+  calls.length = 0
+  rebirth?.onSelect()
+  assert.deepEqual(
+    calls.map((call) => JSON.parse(call.slice('confirm rebirth '.length))),
+    [{ botId: 'chat-a', title: 'Launch' }],
+  )
+})
+
+test("a Bot's chat row targets the Bot itself when rebirthing", () => {
+  const items = menuFor({
+    kind: 'channel',
+    isOwner: true,
+    faces: [{ id: 'bot-a', name: 'Bot', agent: {} }],
+  })
+  const rebirth = items.find((item) => item.key === 'rebirth')
+
+  assert.equal(rebirth?.label, 'Rebirth Bot')
+  calls.length = 0
+  rebirth?.onSelect()
+  assert.deepEqual(
+    calls.map((call) => JSON.parse(call.slice('confirm rebirth '.length))),
+    [{ botId: 'bot-a', title: 'Launch' }],
+  )
+})
+
+test('a non-owned Bot, Task, or group chat does not offer Rebirth Bot', () => {
+  assert.ok(!labels({ avatar: '05-rembrandt', isOwner: false }).includes('Rebirth Bot'))
+  assert.ok(!labels({ isOwner: true }).includes('Rebirth Bot'))
+  assert.ok(!labels({ kind: 'channel', group: true, isOwner: true }).includes('Rebirth Bot'))
 })
