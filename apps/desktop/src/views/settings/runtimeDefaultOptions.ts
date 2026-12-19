@@ -75,7 +75,7 @@ export function useProviderModelConfig(
     }
   }, [teamId, runtimeId, model])
 
-  const options = result?.runtimeId === runtimeId ? result.options : []
+  const options = runtimeId && result?.runtimeId === runtimeId ? result.options : []
   const effortOptions = options.find((o) => o.kind === 'effort')?.options ?? []
 
   return {
