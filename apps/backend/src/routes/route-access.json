@@ -788,6 +788,7 @@
   "POST /agent/conversations/:sessionId/messages/:messageId/retract": "user",
   "POST /agent/conversations/:sessionId/participants": "user",
   "POST /agent/conversations/:sessionId/read": "user",
+  "POST /agent/conversations/:sessionId/rebirth": "user",
   "POST /agent/conversations/:sessionId/runtime": "user",
   "POST /agent/conversations/:sessionId/secrets": "user",
   "POST /agent/conversations/:sessionId/slack-pickup": "user",

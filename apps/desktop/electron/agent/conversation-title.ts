@@ -44,6 +44,27 @@ export async function setBotInstructions(
   )
 }
 
+/** Rebirths a Bot into a same-name successor carrying its settings and memories, then archives the old Bot. */
+export async function rebirthBot(
+  sessionId: string,
+  teamId?: string,
+): Promise<{
+  sessionId: string
+  title: string
+  avatar: string
+  avatarBackground?: string
+  public: boolean
+  archivedSessionId: string
+  copiedMemories: number
+  summaryCarriedOver: boolean
+}> {
+  return callJson(
+    'POST',
+    `/agent/conversations/${encodeURIComponent(sessionId)}/rebirth${teamQuery(teamId)}`,
+    {},
+  )
+}
+
 /** Which personality a Bot's instructions carry and, given `persona`, the instructions switched to it. Saves nothing. */
 export async function resolveBotPersona(
   instructions: string,
