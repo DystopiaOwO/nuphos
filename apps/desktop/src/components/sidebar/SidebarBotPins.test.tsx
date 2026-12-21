@@ -65,6 +65,8 @@ function Harness() {
         confirmArchiveBot: ignore,
         confirmLeaveTask: ignore,
         unlinkChat: () => Promise.resolve(),
+        changeGroupPhoto: ignore,
+        confirmRebirthBot: ignore,
       }),
   )
 }
@@ -136,6 +138,7 @@ test('a pinned Bot right-click shows all the normal Bot menu actions', async () 
         'Copy Bot ID',
         'Edit Bot',
         'Change avatar',
+        'Rebirth Bot',
         'Watch Bot',
         'Archive Bot',
       ],

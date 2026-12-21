@@ -38,4 +38,6 @@ export const sessionAccessApi = {
   agentResolveBotPersona: (instructions: string, persona?: string, teamId?: string) =>
     ipcRenderer.invoke('agent:resolveBotPersona', instructions, persona, teamId),
   agentGetBotFaces: (teamId: string) => ipcRenderer.invoke('agent:getBotFaces', teamId),
+  agentRebirthBot: (sessionId: string, teamId?: string) =>
+    ipcRenderer.invoke('agent:rebirthBot', sessionId, teamId),
 }

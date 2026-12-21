@@ -61,6 +61,7 @@ import { ensureBoardIndexes } from '@/models/boards'
 import { setupCoreIndexes } from '@/models/indexes-core'
 import { agentInstructions } from '@/models/instructions'
 import { ensureMonidIndexes } from '@/models/monid'
+import { teamRuntimeDefaults } from '@/models/runtime-defaults'
 import {
   teamHomeLayouts,
   teamInvitations,
@@ -143,6 +144,7 @@ export async function setupIndexes(): Promise<void> {
     ['sidebar-favorites', setupSidebarFavoritesIndexes],
     ['home-layouts', setupHomeLayoutIndexes],
     ['runtime-fallbacks', setupRuntimeFallbackIndexes],
+    ['runtime-defaults', setupRuntimeDefaultsIndexes],
     ['push-devices', setupPushDeviceIndexes],
     ['push-live-activities', setupLiveActivityIndexes],
     ['agent-devices', setupAgentDeviceIndexes],
@@ -199,6 +201,13 @@ async function setupRuntimeFallbackIndexes(): Promise<void> {
   await teamRuntimeFallbacks().createIndex(
     { teamId: 1, runtimeId: 1 },
     { unique: true, name: 'team_runtime_fallbacks_runtime_unique' },
+  )
+}
+
+async function setupRuntimeDefaultsIndexes(): Promise<void> {
+  await teamRuntimeDefaults().createIndex(
+    { teamId: 1, provider: 1 },
+    { unique: true, name: 'team_runtime_defaults_provider_unique' },
   )
 }
 

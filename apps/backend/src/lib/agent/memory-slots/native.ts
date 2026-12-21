@@ -17,6 +17,8 @@ import {
 import { createMemoryRecord, setupTeamMemoryIndexes } from '../memory-native/store'
 import { createTeamMemoryTools } from '../memory-native/tools'
 
+export { copyNativeBotMemories } from '../memory-native/bot-copy'
+
 import { MEMORY_SPI_VERSION } from './types'
 
 import type {

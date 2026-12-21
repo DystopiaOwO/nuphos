@@ -703,13 +703,16 @@ describe('archive thread', () => {
       ['source', true, by],
     ])
   })
-  test('rejects missing, foreign-owner and cross-team targets without a write', async () => {
+  test('rejects missing, foreign-owner, cross-team and channel targets without a write', async () => {
     await expect(setAgentThreadArchived(actor, 'missing', true)).rejects.toThrow('Target must')
     target.userId = 'other'
     await expect(setAgentThreadArchived(actor, 'target', true)).rejects.toThrow('Target must')
     target.userId = actor.userId
     target.teamId = 'other-team'
     await expect(setAgentThreadArchived(actor, 'target', false)).rejects.toThrow('Target must')
+    target.teamId = actor.teamId
+    target.kind = 'channel'
+    await expect(setAgentThreadArchived(actor, 'target', true)).rejects.toThrow('channel')
     expect(archives).toEqual([])
   })
   test('rejects an actor who left the team', async () => {

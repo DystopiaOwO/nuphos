@@ -222,6 +222,8 @@ export type HomeLayouts = { personal: HomeLayout | null; team: HomeLayout | null
 
 /** Each runtime's fallback, by runtime id: where its conversations move when it runs out or breaks. */
 export type RuntimeFallback = { fallbacks: Record<string, string> }
+export type RuntimeDefaultsConfig = { model?: string; effort?: string; fast?: string }
+export type TeamRuntimeDefaultsResponse = { defaults: Record<string, RuntimeDefaultsConfig> }
 
 export type TeamActivityRange = '1d' | '7d' | '30d'
 
