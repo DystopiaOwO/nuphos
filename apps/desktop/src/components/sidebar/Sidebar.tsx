@@ -6,9 +6,10 @@ import { openBotChannel } from '../channels/botChannel'
 import { SIDEBAR_PANEL_PADDING_CLASS } from '../SidebarNavItem'
 
 import { isChatSection, withChatSections, withSectionActions } from './chat-sections'
-import { SidebarHeaderBar, SidebarTeamSwitcher } from './header'
+import { SidebarHeader } from './header'
 import { SidebarItemContextMenu } from './item-context-menu'
 import { SidebarBackControl, SidebarNavStack } from './nav-stack'
+import { useOpenChatPage } from './open-chat-page'
 import { SidebarIdentitySelector } from './parts'
 import { useRowConfirms } from './row-confirms'
 import { chatSectionActions, useProjectRows } from './section-actions'
@@ -121,6 +122,7 @@ export const Sidebar = memo(function Sidebar({
       onOpenKey,
     })
   const [itemMenu, setItemMenu] = useState<ItemMenuRequest | null>(null)
+  const unlistedPage = useOpenChatPage(agentSessions, teamId, agentSessionId)
   const confirms = useRowConfirms(teamId, archiveChat)
   const projects = useProjectRows(teamId, onSelect, chrome.toggleGroup)
   const openBot = (botId: string) => openBotChannel(teamId, botId, onSelect)
@@ -197,37 +199,30 @@ export const Sidebar = memo(function Sidebar({
           )}
         >
           {!collapsed && (
-            <>
-              <div
-                onMouseDown={() => setDragging(true)}
-                className={clsx(
-                  'absolute right-0 top-[55px] bottom-3 w-0.5 cursor-col-resize z-10',
-                  dragging ? 'bg-action-primary/30' : 'hover:bg-state-hover',
-                )}
-              />
-              <SidebarHeaderBar
-                stats={{ teamId: scope.teamId, active, agentSessionId, onSelect }}
-                onToggleCollapse={onToggleCollapse}
-                canGoBack={canGoBack}
-                canGoForward={canGoForward}
-                onBack={onBack}
-                onForward={onForward}
-                history={history}
-                chatOf={(id) => agentSessions.find((chat) => chat.sessionId === id)}
-                onSearch={onSearch}
-              />
-            </>
+            <div
+              onMouseDown={() => setDragging(true)}
+              className={clsx(
+                'absolute right-0 top-[55px] bottom-3 w-0.5 cursor-col-resize z-10',
+                dragging ? 'bg-action-primary/30' : 'hover:bg-state-hover',
+              )}
+            />
           )}
-          <SidebarTeamSwitcher
-            teamSegment={teamSegment}
-            loading={false}
-            onOpenComputers={onOpenComputers}
-            onOpenSettings={onOpenSettings}
-            onOpenMyPreferences={onOpenMyPreferences}
-            onCreateTeam={onCreateTeam}
+          <SidebarHeader
+            collapsed={collapsed}
+            stats={{ teamId: scope.teamId, active, agentSessionId, onSelect }}
+            onToggleCollapse={onToggleCollapse}
+            canGoBack={canGoBack}
+            canGoForward={canGoForward}
+            onBack={onBack}
+            onForward={onForward}
+            history={history}
+            chatOf={(id) => agentSessions.find((chat) => chat.sessionId === id)}
+            onSearch={onSearch}
           />
           {teamView ? (
             <SidebarTeamPages
+              openSessionId={chatShown ? agentSessionId : null}
+              unlistedPage={unlistedPage}
               page={sidebarPage}
               onPage={changeSidebarPage}
               sections={sidebarSections}
@@ -268,7 +263,12 @@ export const Sidebar = memo(function Sidebar({
               onAcceptInvitation,
               onRejectInvitation,
               onOpenShortcutsHelp,
+              teamSegment,
+              onCreateTeam,
             }}
+            onOpenComputers={onOpenComputers}
+            onOpenTeamSettings={onOpenSettings}
+            onOpenMyPreferences={onOpenMyPreferences}
           />
         </aside>
       </div>

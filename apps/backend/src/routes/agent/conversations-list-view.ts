@@ -11,16 +11,16 @@ import type { SessionThreadResource } from '@/lib/agent/session-thread-resources
 import type { SessionExecutionState } from '@/lib/claude-code-preview/runtime-execution-snapshot'
 import type { SlackAgentThreadSummary } from '@/lib/slack/agent-bot'
 
-import { botPresence, botRuntimes } from '@/lib/agent/bot-presence'
+import { botPresence, botRuntimes, usageHolds } from '@/lib/agent/bot-presence'
 import { explainPresence } from '@/lib/agent/bot-presence-message'
 import { channelFacesField } from '@/lib/agent/channel-faces'
 import { liveAttachment } from '@/lib/agent/db/shared'
 import { lastMessage } from '@/lib/agent/last-message'
-import { usageHeld } from '@/lib/agent/pending-message-types'
-import { listPendingUserMessages } from '@/lib/agent/pending-queue'
+import { withoutResentFailure } from '@/lib/agent/resent-failure'
 import { runChannels } from '@/lib/agent/run-admission'
 import { getActiveAgentRunsForSessions } from '@/lib/agent/run-store'
 import { sessionThreadResources } from '@/lib/agent/session-thread-resources'
+import { forgottenFailureState } from '@/lib/claude-code-preview/forgotten-failure'
 import { withRunChannels } from '@/lib/claude-code-preview/runtime-execution-snapshot'
 import { readRuntimeStates } from '@/lib/claude-code-preview/runtime-state-store'
 import { sessionDesktops, withDesktops } from '@/lib/claude-code-preview/session-desktops'
@@ -47,13 +47,17 @@ const RUN_IN_PROGRESS: SessionExecutionState = {
  *
  * A turn runs while its run holds the session, which is also where its channels
  * come from. A push can still say active just after the run ended; read alone,
- * it would be a turn that answers no channel.
+ * it would be a turn that answers no channel. One still holding a request is
+ * not such a leftover: a turn waiting on a desktop tool has ended its run, and
+ * the request is how the app learns it has to answer.
  */
 export function restingRuntimeState(
   stored: SessionExecutionState | null | undefined,
   liveRun: boolean,
 ): SessionExecutionState {
-  if (stored?.state === 'active' && !liveRun) return READY_FOR_NEXT_MESSAGE
+  if (stored?.state === 'active' && !liveRun && !stored.requests?.length) {
+    return READY_FOR_NEXT_MESSAGE
+  }
 
   return stored ?? (liveRun ? RUN_IN_PROGRESS : READY_FOR_NEXT_MESSAGE)
 }
@@ -165,7 +169,16 @@ export async function serializeConversationList<T extends ListedConversation>(
   const bots = conversations.filter(
     (conversation) => conversation.avatar && conversation.kind !== 'channel',
   )
-  const [desktops, faces, answering, lastMessages, runtimes, holds] = await Promise.all([
+  const [states, desktops, faces, answering, lastMessages, runtimes, holds] = await Promise.all([
+    // A forgotten failure is filled in first: a queued retry clears it like any other.
+    Promise.all(
+      conversations.map(async (conversation, i) => {
+        const state =
+          runtimeStates[i] ?? (activeRuns[i] ? null : forgottenFailureState(conversation))
+
+        return state && withoutResentFailure(state, conversation)
+      }),
+    ),
     Promise.all(conversations.map((conversation) => sessionDesktops(conversation))),
     Promise.all(
       conversations.map((conversation) =>
@@ -190,21 +203,15 @@ export async function serializeConversationList<T extends ListedConversation>(
           },
         )
       : undefined,
-    // A usage limit holding a Bot's queue, so its row says Out of usage as its chat does.
-    teamId && bots.length
-      ? Promise.all(
-          bots.map(async (bot) =>
-            usageHeld((await listPendingUserMessages(bot.userId, bot.sessionId))[0]),
-          ),
-        )
-      : [],
+    // A spent usage limit, so a Bot's row says Out of usage as its chat does.
+    teamId ? usageHolds(bots) : [],
   ])
 
   return conversations.map((conversation, index) => {
     const run = activeRuns[index]
     const runtimeState = withRunChannels(
       withDesktops(
-        restingRuntimeState(runtimeStates[index], Boolean(run)),
+        restingRuntimeState(states[index], Boolean(run)),
         desktops[index] ?? { tools: [], canOpen: false },
       ),
       run,

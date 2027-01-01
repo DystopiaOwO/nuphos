@@ -13,6 +13,10 @@ const resolved: unknown[] = []
 // Whether the store still holds the question open, so this call resolves it.
 let stillOpen = true
 let conversation: Partial<AgentConversation> | null = null
+// The member's own connected accounts.
+let accounts: Record<string, unknown>[] = []
+// Conversations listed ahead of `conversation`.
+let listedFirst: unknown[] = []
 // The turn that tells the agent, which settles when the agent's turn ends.
 let run: Promise<undefined> = Promise.resolve(undefined)
 // The agents wake after the questions close: lets that run.
@@ -30,7 +34,13 @@ useAgentDb({
 })
 useDb({
   db: () => ({
-    collection: () => ({
+    collection: (name: string) => ({
+      find: () => ({
+        toArray: () =>
+          Promise.resolve(
+            name === 'personal_credentials' ? accounts : [...listedFirst, conversation],
+          ),
+      }),
       // The open request, read before it is closed.
       findOne: async (filter: Record<string, unknown>) => ({
         inputRequests: [{ id: filter['inputRequests.id'], question: 'Q' }],
@@ -46,7 +56,7 @@ useDb({
   }),
 })
 
-const { addedCredentialIds, answerCredentialAsks, selectedProviders } =
+const { addedCredentialIds, answerCredentialAsks, answerOwnSignInAsks, selectedProviders } =
   await import('./credential-asks')
 
 const ask = (id: string, providers?: string[]): InputRequest => ({
@@ -221,5 +231,119 @@ describe('answerCredentialAsks', () => {
     await woken()
 
     expect(turns).toEqual([])
+  })
+})
+
+// #8110: signing in again selects nothing new, so no selection save answers these.
+describe('answerOwnSignInAsks', () => {
+  const account = { _id: { toHexString: () => 'a1' }, provider: 'github', login: 'octo' }
+  const own: InputRequest = {
+    ...ask('q-own'),
+    category: 'integration',
+    credentials: [{ provider: 'personal', id: 'github' }],
+  }
+  const signIn = async (selected: string[], connected: Record<string, unknown>[]) => {
+    conversation = {
+      sessionId: 's1',
+      userId: 'owner',
+      teamId: 't1',
+      credentialAccess: { personalCredentialIds: selected } as never,
+      inputRequests: [own, ask('q-any', ['github'])],
+    }
+    accounts = connected
+    await answerOwnSignInAsks('owner', 'github')
+    await woken()
+  }
+
+  test('a sign-in that makes a selected account usable answers only the exact question', async () => {
+    await signIn(['github'], [account])
+
+    expect(resolved).toHaveLength(1)
+    expect(turns[0]?.text).toContain('q-own')
+    expect(turns[0]?.text).not.toContain('q-any')
+  })
+
+  test('an account that is not selected, or still needs reconnecting, stays asked', async () => {
+    await signIn([], [account])
+    await signIn(['github'], [{ ...account, reconnectRequiredAt: new Date() }])
+
+    expect(resolved).toHaveLength(0)
+  })
+
+  test('a conversation that cannot be read does not leave the others unanswered', async () => {
+    listedFirst = [
+      {
+        sessionId: 's0',
+        get credentialAccess(): never {
+          throw new Error('unreadable')
+        },
+      },
+    ]
+    await signIn(['github'], [account])
+    listedFirst = []
+
+    expect(resolved).toHaveLength(1)
+  })
+})
+
+// #9513: only an account the conversation could not use when it asked answers these.
+describe('a question for another account', () => {
+  const before = new Date('2026-11-09T00:00:00Z')
+  const after = new Date('2026-11-11T00:00:00Z')
+  const outlook = (login: string, createdAt: Date, teamId = 't1') => ({
+    _id: { toHexString: () => login },
+    provider: 'outlook',
+    login,
+    teamId,
+    createdAt,
+  })
+  const work = outlook('work', before)
+  const setUp = (selected: string[], connected: Record<string, unknown>[]) => {
+    accounts = connected
+    conversation = {
+      sessionId: 's1',
+      userId: 'owner',
+      teamId: 't1',
+      credentialAccess: { personalCredentialIds: selected } as never,
+      inputRequests: [
+        { ...ask('q'), credentials: [{ provider: 'personal', id: 'outlook', another: true }] },
+      ],
+    }
+  }
+  const select = () => answerCredentialAsks('s1', { personalCredentialIds: ['outlook'] })
+  const signIn = () => answerOwnSignInAsks('owner', 'outlook')
+
+  test('selecting the account it already had leaves it open; the sign-in then answers it', async () => {
+    setUp(['outlook'], [work])
+    await select()
+    expect(resolved).toHaveLength(0)
+
+    accounts = [work, outlook('home', after)]
+    await signIn()
+    expect(resolved).toHaveLength(1)
+  })
+
+  test('a sign-in before the provider is selected leaves it open; selecting then answers it', async () => {
+    setUp([], [work, outlook('home', after)])
+    await signIn()
+    expect(resolved).toHaveLength(0)
+
+    setUp(['outlook'], accounts)
+    await select()
+    await woken()
+    expect(resolved).toHaveLength(1)
+    expect(turns).toHaveLength(1)
+  })
+
+  test('an account connected for another team leaves it open', async () => {
+    setUp(['outlook'], [work, outlook('home', after, 't2')])
+    await signIn()
+    expect(resolved).toHaveLength(0)
+  })
+
+  test('signing in to the same account again leaves it open', async () => {
+    setUp(['outlook'], [{ ...work, updatedAt: after }])
+    await signIn()
+    expect(resolved).toHaveLength(0)
   })
 })

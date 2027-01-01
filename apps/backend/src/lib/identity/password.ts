@@ -6,11 +6,12 @@ import { db } from '@/lib/db'
 import { consumeLocal, consumeQuota } from '@/lib/download-handoff-rate-limit'
 import { verifyEmailOtp } from '@/lib/email-otp'
 import { AppError } from '@/lib/errors'
+import { signInTime } from '@/lib/identity/auth'
 import { revokeAllCliTokens } from '@/lib/identity/cli-tokens'
 import { revokeAllUserSessions } from '@/lib/identity/sessions'
 import { mapUser, users } from '@/lib/identity/shared'
 import { sha256Hex } from '@/lib/journal/hashing'
-import { revokeAllMcpOAuthGrants } from '@/lib/oauth/store'
+import { revokeAllMcpOAuthGrants } from '@/lib/oauth/connections'
 import { clientIp } from '@/lib/request-origin'
 
 import type { Context } from 'hono'
@@ -69,11 +70,10 @@ async function admit(email: string, ip: string | undefined) {
       windowSeconds: IP_WINDOW_SECONDS,
     }
     const quota = await consumeQuota(window)
-    // Redis configured but not answering reads as 'unavailable', and unlike
-    // email-otp this path does not fail open on it. Argon2 is the scarce
-    // resource here: with no cap one caller rotating addresses holds the work
-    // pool until the global cap answers 429 login_busy to everybody, which is
-    // the denial the quota exists to prevent. The fallback is the in-process
+    // Redis configured but not answering reads as 'unavailable'. Argon2 is the
+    // scarce resource here: with no cap one caller rotating addresses holds the
+    // work pool until the global cap answers 429 login_busy to everybody, which
+    // is the denial the quota exists to prevent. The fallback is the in-process
     // window the backend already counts when Redis is not configured, so an
     // outage costs a replica its shared count, not its quota: 30 attempts per
     // address per 15 minutes, and the local dev stack stays exempt inside it.
@@ -106,8 +106,9 @@ async function admit(email: string, ip: string | undefined) {
 /** The HTTP entry point: take the body and the client IP straight off the request. */
 export async function signInFromRequest(c: Context) {
   const input: unknown = await c.req.json().catch(() => null)
+  const signedInAt = signInTime()
 
-  return signInWithPassword(input, clientIp(c))
+  return { user: await signInWithPassword(input, clientIp(c)), signedInAt }
 }
 
 export async function signInWithPassword(input: unknown, ip?: string) {
@@ -140,13 +141,14 @@ export async function setPasswordWithEmailCode(input: unknown) {
   const passwordHash = await passwordWork(() =>
     Bun.password.hash(password, { algorithm: 'argon2id' }),
   )
+  const signedInAt = new Date()
   const result = await users().updateOne(
     { _id: new ObjectId(user.id), deletedAt: { $exists: false } },
     {
       $set: {
         passwordHash,
-        sessionsInvalidBefore: Math.floor(Date.now() / 1000),
-        updatedAt: new Date(),
+        sessionsInvalidBefore: Math.floor(signedInAt.getTime() / 1000),
+        updatedAt: signedInAt,
       },
     },
   )
@@ -156,7 +158,8 @@ export async function setPasswordWithEmailCode(input: unknown) {
 
   await signOutEverywhere(user.id)
 
-  return user
+  // The session this starts is dated at this reset, so a later one ends it.
+  return { user, signedInAt }
 }
 
 /**
@@ -169,5 +172,7 @@ export async function signOutEverywhere(userId: string): Promise<void> {
     revokeAllUserSessions(userId),
     revokeAllCliTokens(userId),
     revokeAllMcpOAuthGrants(userId),
+    // A passkey still being added is dropped with them.
+    users().updateOne({ _id: new ObjectId(userId) }, { $unset: { passkeyChallenge: '' } }),
   ])
 }

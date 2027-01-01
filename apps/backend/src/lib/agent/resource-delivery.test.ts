@@ -216,6 +216,71 @@ test('a PR turned into a draft and back marks every linked tag, keeping its heal
   }
 })
 
+test('a PR the merge queue removes wakes its linked session', async () => {
+  const dequeue = (reason: string, state: string, sender: { type: string; login: string }) =>
+    routeResourceWebhook(
+      'pull_request',
+      { ...payload, action: 'dequeued', reason, pull_request: { number: 56, state }, sender },
+      `delivery-${reason}`,
+    )
+  const queue = { type: 'Bot', login: 'github-merge-queue[bot]' }
+  const maintainer = { type: 'User', login: 'maintainer' }
+
+  await dequeue('CI_FAILURE', 'open', queue)
+  await dequeue('MERGE_CONFLICT', 'open', queue)
+  // Someone reordering the queue, and a merge, which its own closed event reports.
+  await dequeue('MANUAL', 'open', maintainer)
+  await dequeue('MERGE', 'closed', maintainer)
+  expect(queued.map((turn) => turn.summary)).toEqual([
+    'GitHub pull_request.dequeued (CI_FAILURE).',
+    'GitHub pull_request.dequeued (MERGE_CONFLICT).',
+  ])
+})
+
+const issue = {
+  installation: { id: 12 },
+  repository: { id: 34, full_name: 'acme/app' },
+  sender: { type: 'User', login: 'maintainer' },
+  issue: { number: 56, state: 'open' },
+}
+
+test('a linked issue wakes when it is assigned or closed, and closing marks its tag', async () => {
+  await routeResourceWebhook('issues', { ...issue, action: 'assigned' }, 'assign')
+  expect(stateUpdates).toHaveLength(0)
+  await routeResourceWebhook(
+    'issues',
+    { ...issue, action: 'closed', issue: { number: 56, state: 'closed' } },
+    'close',
+  )
+  expect(queued.map((turn) => turn.summary)).toEqual([
+    'GitHub issues.assigned.',
+    'GitHub issues.closed.',
+  ])
+  expect(stateUpdates).toEqual([
+    [
+      { conversationId: { $in: [conversationId] }, 'resource.key': 'github/12/34/56' },
+      { $set: { 'resource.state': 'closed', 'resource.draft': false, 'resource.health': null } },
+    ],
+  ])
+})
+
+test('a closed issue stays quiet until it is reopened', async () => {
+  conversations = [
+    {
+      ...conversation,
+      linkedResources: [{ ...conversation.linkedResources[0]!, state: 'closed' }],
+    },
+  ]
+  await routeResourceWebhook('issues', { ...issue, action: 'assigned' }, 'assign')
+  expect(queued).toHaveLength(0)
+  await routeResourceWebhook('issues', { ...issue, action: 'reopened' }, 'reopen')
+  expect(queued.map((turn) => turn.summary)).toEqual(['GitHub issues.reopened.'])
+  expect(stateUpdates[0]).toEqual([
+    { conversationId: { $in: [conversationId] }, 'resource.key': 'github/12/34/56' },
+    { $set: { 'resource.state': 'open', 'resource.draft': false } },
+  ])
+})
+
 const review = {
   installation: { id: 12 },
   repository: { id: 34, full_name: 'acme/app' },

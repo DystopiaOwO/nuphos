@@ -1,6 +1,5 @@
 import { AppError } from '@/lib/errors'
 
-import { getSessionBypass } from './auto-mode/store'
 import { BOT_AVATAR_BACKGROUNDS, FACE_NAME } from './bot-avatars'
 import { createBot } from './bots'
 import { agentConversations, getReadableConversation, setConversationArchived } from './db'
@@ -54,8 +53,7 @@ export async function rebirthBot(
   if (conversation.archivedAt)
     throw new AppError(400, 'invalid_request', 'Archived Bot cannot be reborn')
 
-  const fullAccess = await getSessionBypass(sourceSessionId, userId).catch(() => true)
-  const created = await createBot(userId, teamId, fullAccess, {
+  const created = await createBot(userId, teamId, { sameAs: sourceSessionId }, {
     source: { via: 'new_bot' },
     title: conversation.title,
     ...(isBotAvatar(conversation.avatar) ? { avatar: conversation.avatar } : {}),

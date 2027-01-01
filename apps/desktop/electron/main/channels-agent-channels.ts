@@ -4,6 +4,7 @@ import * as agent from '../agent'
 
 import type {
   BotImportSelection,
+  BotImportSource,
   BotImportStart,
   BotImportTarget,
   StarterBotOptions,
@@ -30,7 +31,8 @@ export const agentChannelChannels = {
     id: string,
     selection: BotImportSelection,
   ) => agent.applyBotImport(target, id, selection),
-  'agent:saveGrokExportSkill': () => agent.saveGrokExportSkill(),
+  'agent:saveBotExportSkill': (_e: unknown, source: BotImportSource) =>
+    agent.saveBotExportSkill(source),
   'agent:createChannel': (_e: unknown, teamId: string, group?: boolean, title?: string) =>
     agent.createChannel(teamId, group, title),
   'agent:createBot': (_e: unknown, teamId: string, bot?: agent.NewBot) =>
@@ -51,8 +53,19 @@ export const agentChannelChannels = {
   'agent:listChannelMentions': (_e: unknown, teamId: string) => agent.listChannelMentions(teamId),
   'agent:notifyMention': (
     e: IpcMainInvokeEvent,
-    args: { messageId: string; title: string; body: string; sessionId: string; teamId?: string },
+    args: {
+      messageId: string
+      byBot?: boolean
+      title: string
+      body: string
+      sessionId: string
+      teamId?: string
+    },
   ) => agent.notifyMention({ ...args, parentWindow: BrowserWindow.fromWebContents(e.sender) }),
+  'agent:notifyBotPost': (
+    e: IpcMainInvokeEvent,
+    args: { activitySeq: number; title: string; body: string; sessionId: string; teamId?: string },
+  ) => agent.notifyBotPost({ ...args, parentWindow: BrowserWindow.fromWebContents(e.sender) }),
   'agent:listChannelAgents': (_e: unknown, channelId: string, teamId: string) =>
     agent.listChannelAgents(channelId, teamId),
   'agent:addChannelAgent': (_e: unknown, channelId: string, teamId: string, agentId: string) =>

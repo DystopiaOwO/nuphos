@@ -30,7 +30,7 @@ export function allows(access: DeviceAccessLevel | null, needed: DeviceAccessLev
 }
 
 /** Who owns a computer: whoever made a cloud computer, or the person whose computer it is. */
-export function deviceOwner(device: AgentDevice): string {
+export function deviceOwner(device: { userId: string; box?: { createdBy?: string } }): string {
   return device.box?.createdBy ?? device.userId
 }
 
@@ -236,9 +236,4 @@ export async function revokeBoxStreams(
       ),
     ),
   )
-}
-
-/** For a person who left the team, was removed, or lost a role: every Box of that team. */
-export async function revokeTeamBoxStreams(teamId: string, actorId: string): Promise<void> {
-  await revokeBoxStreams(await listTeamBoxes(teamId).catch(() => []), [actorId], teamId)
 }

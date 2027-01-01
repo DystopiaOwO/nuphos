@@ -3,6 +3,7 @@ import {
   isProviderRefusal,
   isUpstreamRateLimit,
 } from '@/lib/claude-code-preview/acp-refusal-notice'
+import { PROVIDER_SUBSCRIPTION_ENDED } from '@/lib/claude-code-preview/failure-words'
 import { turnFailureCause } from '@/lib/claude-code-preview/openab-acp-errors'
 import { userSetupFailure } from '@/lib/claude-code-preview/plain-failure'
 import { isRuntimeRefusal, resentAfter } from '@/lib/claude-code-preview/runtime-refusal'
@@ -12,13 +13,7 @@ import { captureException } from '@/lib/posthog'
 import { traceAgentChatError, traceAgentChatEvent } from './trace'
 
 import type { AgentRunTrace } from './types'
-
-/**
- * The provider's 403 for a plan that has ended (OpenCode Go: `The OpenCode Go subscription for this
- * API key's workspace has ended.`). Only its owner renewing the plan helps, so it is neither a usage
- * limit the queue waits out nor a sign-in; it is told apart here, for Error Tracking alone.
- */
-const PROVIDER_SUBSCRIPTION_ENDED = /^The [^\n]*? subscription for [^\n]*? has ended\b/u
+import type { HostRelease } from '@/lib/claude-code-preview/host-release'
 
 /**
  * The agent's own state or the user's own setup, which the app already names, or undefined
@@ -48,14 +43,14 @@ function agentState(error: unknown): string | undefined {
 
 /**
  * Logs a trigger turn that did not run, and says whether it failed. A turn the queue sends again
- * (`resentAfter`: a busy runtime's refusal, an agent host away or offline, or an agent out of
+ * (`resentAfter`: a busy runtime's refusal, an agent host away or offline, a failed account lookup, or an agent out of
  * usage that the queue waits out) is expected: a warning, and not a failure.
  */
 export function recordTriggerRunFailure(
   error: unknown,
   trace: AgentRunTrace,
   source: string,
-  runtime: { buildSha?: string; adapterVersion?: string } = {},
+  runtime: { buildSha?: string; adapterVersion?: string; host?: HostRelease } = {},
   turn: { clientResendsRefusal?: boolean; waitsOutUsage?: boolean } = {},
 ): boolean {
   if (resentAfter(error, turn)) {
@@ -73,6 +68,7 @@ export function recordTriggerRunFailure(
     agent_state: state ?? null,
     build_sha: runtime.buildSha ?? null,
     adapter_version: runtime.adapterVersion ?? null,
+    ...(runtime.host ? { host_app: runtime.host.app, host_version: runtime.host.version } : {}),
   }
 
   traceAgentChatError('agent.trigger.request.error', error, trace, errorContext)

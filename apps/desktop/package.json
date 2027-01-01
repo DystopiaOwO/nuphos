@@ -1,14 +1,14 @@
 {
   "name": "k8s-gui",
   "private": true,
-  "version": "0.177.0",
+  "version": "0.193.0",
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
     "build": "tsc -b --noEmit && vite build",
     "typecheck": "tsc -b --noEmit",
     "lint": "eslint .",
-    "test": "node --experimental-strip-types --experimental-test-module-mocks --test \"electron/**/*.test.ts\" \"src/**/*.test.ts\" \"local-runtime/*.test.mjs\"",
+    "test": "node --experimental-strip-types --experimental-test-module-mocks --import ../../scripts/test-tmpdir.mjs --test \"electron/**/*.test.ts\" \"src/**/*.test.ts\" \"local-runtime/*.test.mjs\"",
     "electron:build": "vite build && electron-builder",
     "electron:start": "electron .",
     "release": "vite build && electron-builder --publish always",
@@ -102,6 +102,9 @@
   "build": {
     "appId": "ai.nuphos.desktop",
     "productName": "Nuphos",
+    "electronFuses": {
+      "enableNodeCliInspectArguments": false
+    },
     "artifactName": "${productName}-${version}-${arch}.${ext}",
     "directories": {
       "output": "release",
@@ -194,6 +197,14 @@
     },
     "extraResources": [
       {
+        "from": "../../LICENSE",
+        "to": "LICENSE"
+      },
+      {
+        "from": "../../NOTICE",
+        "to": "NOTICE"
+      },
+      {
         "from": "build/local-runtime/${platform}-${arch}",
         "to": "local-runtime",
         "filter": [
@@ -231,6 +242,7 @@
       "katex@<0.18.2": "^0.19.1"
     },
     "patchedDependencies": {
+      "@novnc/novnc@1.7.0": "patches/@novnc__novnc@1.7.0.patch",
       "app-builder-lib@26.15.7": "patches/app-builder-lib@26.15.7.patch",
       "electron-chrome-extensions@4.10.0": "patches/electron-chrome-extensions@4.10.0.patch"
     }

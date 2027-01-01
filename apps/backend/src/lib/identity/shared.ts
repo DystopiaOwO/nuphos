@@ -22,6 +22,8 @@ export type NuphosUserDoc = {
   avatarURL: string
   language: string
   aiConsent?: { version: string; accepted: boolean; updatedAt: Date }
+  /** Installations that turned the usage data setting off; any one stops server-side analytics. */
+  usageDataOffDevices?: string[]
   passwordHash?: string
   sessionsInvalidBefore?: number
   profileEdited?: boolean
@@ -36,6 +38,8 @@ export type NuphosUserDoc = {
   mfaFailures?: { count: number; since: Date }
   /** A passkey ceremony's challenge for this account (mfa-passkeys.ts). */
   passkeyChallenge?: { value: string; createdAt: Date }
+  /** When every connected app was last signed out; approvals up to then stay refused. */
+  mcpDisconnectedAt?: Date
   createdAt: Date
   updatedAt: Date
   deletedAt?: Date
@@ -77,6 +81,8 @@ export type NuphosTeamDoc = {
   freeBoxesDeleted?: { deviceId: string; at: Date }[]
   /** End-to-end encryption (#7147); unset is `off`. */
   encryption?: { state: EncryptionState; since: Date }
+  /** An administrator turned agent memory off (#7802); unset is on. */
+  memoryOff?: true
   createdAt: Date
   updatedAt: Date
   deletedAt?: Date
@@ -121,7 +127,7 @@ export function mapTeam(team: NuphosTeamDoc): NuphosTeam {
       state: team.encryption?.state ?? 'off',
       since: team.encryption?.since.toISOString() ?? null,
     },
-    capabilities: capabilities(team.encryption?.state),
+    capabilities: capabilities(team.encryption?.state, team.memoryOff),
   }
 }
 

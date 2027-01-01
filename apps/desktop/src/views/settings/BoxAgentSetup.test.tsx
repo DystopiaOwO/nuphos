@@ -79,6 +79,9 @@ Object.assign(dom, {
 
       return {}
     },
+    boxSetCustomProvider: async (...args: unknown[]) => {
+      calls.saved.push(args)
+    },
     boxRemoveAgent: async (_deviceId: string, _teamId: string, instanceId: string) => {
       calls.removed.push(instanceId)
     },
@@ -164,14 +167,14 @@ function type(field: Element, value: string) {
   )
 }
 
-async function addOpenCode(container: HTMLElement, provider = 'opencode') {
+async function addOpenCode(container: HTMLElement, provider = 'opencode', device = {}) {
   const root = createRoot(container)
 
   await act(() =>
     root.render(
       createElement(BoxAgentSetup, {
         teamId: 't1',
-        device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio' },
+        device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio', ...device },
         provider,
         agents: [],
         onDone: () => {},
@@ -190,6 +193,29 @@ async function addOpenCode(container: HTMLElement, provider = 'opencode') {
 
   return root
 }
+
+test('one added on another computer that takes a custom provider saves it there', async () => {
+  const container = dom.document.createElement('div') as unknown as HTMLElement
+
+  dom.document.body.append(container as never)
+  calls.saved = []
+  calls.logins = 0
+  const root = await addOpenCode(container, 'opencode', {
+    deviceId: 'box',
+    customProviders: ['claude-code', 'codex', 'opencode'],
+  })
+
+  try {
+    assert.deepEqual(calls.saved, [
+      ['box', 't1', 'i1', { baseUrl: 'http://127.0.0.1:4000/v1', models: ['llama3', 'qwen3'] }],
+    ])
+    assert.equal(calls.logins, 0)
+    assert.match(container.textContent ?? '', /OpenCode is ready on Atlas Studio/)
+  } finally {
+    await act(() => root.unmount())
+    container.remove()
+  }
+})
 
 test('an OpenCode here with its own provider saves it and skips the sign-in', async () => {
   const container = dom.document.createElement('div') as unknown as HTMLElement
@@ -348,7 +374,9 @@ test("a new Codex here may take this computer's own sign-in, which lists that ag
     const done: (string | null)[] = []
 
     dom.document.body.append(container as never)
-    local = { agents: { codex: { adopted, cli } } } as unknown as LocalRuntimeState
+    local = {
+      agents: { codex: { adopted, adoptable: !adopted, cli } },
+    } as unknown as LocalRuntimeState
     await act(() =>
       root.render(
         createElement(BoxAgentSetup, {
@@ -413,6 +441,70 @@ test("a new Codex here may take this computer's own sign-in, which lists that ag
       assert.match(view.container.textContent ?? '', /Codex is ready on Atlas Studio/)
       await act(() => view.button('Done')!.click())
       assert.deepEqual(view.done, [null])
+    } finally {
+      await view.close()
+    }
+  } finally {
+    loginState = 'connected'
+    local = null
+  }
+})
+
+test("a new CodeBuddy here may take this computer's own sign-in, though it has no other method", async () => {
+  const own = "Use this computer's sign-in"
+  /** Adds a CodeBuddy up to its sign-in, with its own agent listed or not. */
+  const signIn = async (adopted: boolean) => {
+    const container = dom.document.createElement('div') as unknown as HTMLElement
+    const root = createRoot(container)
+
+    dom.document.body.append(container as never)
+    local = {
+      agents: { codebuddy: { adopted, adoptable: !adopted } },
+    } as unknown as LocalRuntimeState
+    await act(() =>
+      root.render(
+        createElement(BoxAgentSetup, {
+          teamId: 't1',
+          device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio' },
+          provider: 'codebuddy',
+          agents: [],
+          onDone: () => {},
+        } as unknown as Parameters<typeof BoxAgentSetup>[0]),
+      ),
+    )
+    await submit(container)
+
+    return {
+      container,
+      button: [...container.querySelectorAll('button')].find((b) => b.textContent === own),
+      close: async () => {
+        await act(() => root.unmount())
+        container.remove()
+      },
+    }
+  }
+
+  loginState = 'awaiting_authorization'
+  calls.removed = []
+  calls.adopted = []
+  try {
+    const listed = await signIn(true)
+
+    assert.equal(listed.button, undefined, 'an agent already uses the sign-in')
+    await listed.close()
+
+    const view = await signIn(false)
+
+    try {
+      assert.ok(view.button, 'offered beside the browser sign-in')
+      assert.deepEqual(calls.adopted, [], 'never taken without a click')
+      await act(async () => {
+        view.button!.click()
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      })
+      assert.deepEqual(calls.adopted, ['codebuddy'])
+      assert.deepEqual(calls.removed, ['i1'], 'the new runtime is not left behind')
+      assert.match(view.container.textContent ?? '', /CodeBuddy is ready on Atlas Studio/)
     } finally {
       await view.close()
     }

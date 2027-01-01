@@ -98,6 +98,30 @@ test('without a Resend key the backend runs with email sign-in off', async () =>
   assert.equal(variables.NUPHOS_EMAIL_FROM, undefined)
 })
 
+test('the backend gets the admin team only when it is set', async () => {
+  const backend = async () =>
+    (await dataTemplate(context, project)).resources.find((r) => r.name === 'backend').variables
+  assert.equal((await backend()).ATLAS_ADMIN_TEAM_ID, undefined)
+  process.env.ATLAS_ADMIN_TEAM_ID = '64b5f1c2e4b0a1d2c3e4f5a6'
+  try {
+    assert.equal((await backend()).ATLAS_ADMIN_TEAM_ID.value, '64b5f1c2e4b0a1d2c3e4f5a6')
+  } finally {
+    delete process.env.ATLAS_ADMIN_TEAM_ID
+  }
+})
+
+test('the backend gets the sign-in regions team only when it is set', async () => {
+  const backend = async () =>
+    (await dataTemplate(context, project)).resources.find((r) => r.name === 'backend').variables
+  assert.equal((await backend()).SIGN_IN_REGIONS_TEAM_ID, undefined)
+  process.env.SIGN_IN_REGIONS_TEAM_ID = '64b5f1c2e4b0a1d2c3e4f5a6'
+  try {
+    assert.equal((await backend()).SIGN_IN_REGIONS_TEAM_ID.value, '64b5f1c2e4b0a1d2c3e4f5a6')
+  } finally {
+    delete process.env.SIGN_IN_REGIONS_TEAM_ID
+  }
+})
+
 test('the backend gets the WebRTC settings only when they are set', async () => {
   const names = [
     'WEBRTC_STUN_URLS',
@@ -119,5 +143,17 @@ test('the backend gets the WebRTC settings only when they are set', async () => 
     for (const name of names) assert.equal(variables[name].value, process.env[name])
   } finally {
     for (const name of names) delete process.env[name]
+  }
+})
+
+test('the backend gets the Claude Code compaction window only when it is set', async () => {
+  const backend = async () =>
+    (await dataTemplate(context, project)).resources.find((r) => r.name === 'backend').variables
+  assert.equal((await backend()).CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined)
+  process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '400000'
+  try {
+    assert.equal((await backend()).CLAUDE_CODE_AUTO_COMPACT_WINDOW.value, '400000')
+  } finally {
+    delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
   }
 })

@@ -11,6 +11,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import ai.nuphos.android.ui.chats.ChatDecisions
+import ai.nuphos.android.ui.chats.rememberQuestionConnect
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.test.hasText
@@ -75,6 +80,8 @@ class OwnCredentialCardFixtureDeviceTest {
     private var savedAccess: Any? = null
     private var savedOnRevoked: () -> Unit = {}
     @Volatile private var claimed = false
+    /** Connected before, and since refused by Google. */
+    @Volatile private var refused = false
     private var shown: Activity? = null
     private var launch: Intent? = null
     private lateinit var browser: Instrumentation.ActivityMonitor
@@ -93,7 +100,7 @@ class OwnCredentialCardFixtureDeviceTest {
         override suspend fun agents() = emptyList<ChannelAgent>()
         override suspend fun attachment(groupId: String): TransferDownloadGroup = error("No files in this fixture")
         override suspend fun upload(attachments: List<ai.nuphos.android.model.ComposerAttachment>): String = error("Not posting in this fixture")
-        override suspend fun post(text: String, id: String, upload: String?, replyTo: String?) = error("Not posting in this fixture")
+        override suspend fun post(text: String, id: String, upload: String?, replyTo: String?, mentions: List<String>) = error("Not posting in this fixture")
         override suspend fun pending() = listOf(
             AgentConversation(sessionId = "bot-mail", title = "Mail Helper", isOwner = true,
                 inputRequests = if (saved.isNotEmpty()) emptyList() else listOf(Http.json.decodeFromString<InputRequest>(
@@ -116,6 +123,7 @@ class OwnCredentialCardFixtureDeviceTest {
             val text = when (path) {
                 "/agent/credential-options" -> if (claimed)
                     """{"options":{"personalCredentials":[{"provider":"gmail","login":"riley@example.com"}]}}"""
+                    else if (refused) """{"options":{"personalCredentials":[{"provider":"gmail","login":"riley@example.com","status":"reconnect_required"}]}}"""
                     else """{"options":{}}"""
                 "/personal-credentials/gmail/start" ->
                     """{"authorizeUrl":"https://accounts.example.com/o/oauth2/auth?fixture=1","state":"fixture-state"}"""
@@ -147,7 +155,14 @@ class OwnCredentialCardFixtureDeviceTest {
         Http::class.java.getDeclaredField("client").also { it.isAccessible = true }.set(null, original)
     }
 
-    @Test fun anOwnGmailNotConnectedYetIsSignedInToFromTheCard() {
+    @Test fun anOwnGmailNotConnectedYetIsSignedInToFromTheCard() = signsInToGmailFromTheCard()
+
+    @Test fun anOwnGmailNeedingReconnectIsSignedInToFromTheCard() {
+        refused = true
+        signsInToGmailFromTheCard()
+    }
+
+    private fun signsInToGmailFromTheCard() {
         val transport = Transport()
         val session = ChannelSession(team.id, "bot-mail", "Mail Helper", transport)
         val connectors = ConnectorsStore(ConnectorApi(token))
@@ -157,6 +172,7 @@ class OwnCredentialCardFixtureDeviceTest {
         compose.waitUntil(10_000) { compose.onAllNodes(hasText(asked)).fetchSemanticsNodes().isNotEmpty() }
         capture("own-gmail-1-card")
 
+        compose.onNodeWithTag("chat.decision").performClick()
         compose.onNodeWithTag("bot-question-connect").performClick()
         compose.waitUntil(15_000) {
             browser.hits == 1 || compose.onAllNodesWithTag("bot-question-failure").fetchSemanticsNodes().isNotEmpty()
@@ -186,8 +202,14 @@ class OwnCredentialCardFixtureDeviceTest {
                 CompositionLocalProvider(LocalAgentStore provides store, LocalConnectorsStore provides connectors) {
                     NuphosTheme(darkTheme = false) {
                         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                            val selected = remember { mutableStateOf(emptyList<String>()) }
+                            val scope = rememberCoroutineScope()
                             ChannelTranscript(session, ChannelPost.items(session.posts, session.events, emptyList(), session.questions),
-                                viewerId = "me", onLink = {})
+                                viewerId = "me", onLink = {}, onDecision = { selected.value = listOf(it) })
+                            if (selected.value.isNotEmpty()) {
+                                ChatDecisions(session.open, session.questions, session.questionsBotId, selected.value,
+                                    scope, { true }, rememberQuestionConnect(session.open) { true }, {}, {}) { selected.value = emptyList() }
+                            }
                         }
                     }
                 }

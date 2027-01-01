@@ -14,7 +14,14 @@ final class OpenQuestions {
     private var answered: Set<String> = []
     /// Why the last answer to a question failed, by `BotQuestion.id`, until it is answered again.
     private(set) var failures: [String: String] = [:]
-    private let token: String
+    /// Answers given here, shown in the chat until it returns the posts that record them (`SubmittedAnswer`).
+    private(set) var answeredCards: [String: BotQuestion] = [:]
+    private(set) var submitted: [SubmittedAnswer] = []
+    /// The files each question attaches, by `BotQuestion.id`, once read.
+    private(set) var attachments: [String: [TransferDownloadGroup.File]] = [:]
+    /// Where a sheet closed without sending was left, by `BotQuestion.id`, so opening it again loses nothing.
+    @ObservationIgnored var drafts: [String: QuestionDraft] = [:]
+    let token: String
 
     init(token: String, teamId: String) {
         self.token = token
@@ -27,13 +34,50 @@ final class OpenQuestions {
         try await WorkspaceAPI.request("teams/\(teamId)/file-transfers/\(groupId)/download", token: token)
     }
 
+    /// What `refs`, at most 50, are now for the viewer, or nil if they could not be read.
+    func resolve(_ refs: [EntityRef]) async -> [EntityRef: ResolvedEntity]? {
+        let body = JSONValue.object(["refs": .array(refs.map { .object(["kind": .string($0.kind.rawValue), "id": .string($0.id)]) })])
+        guard let read: Resolved = try? await WorkspaceAPI.request("teams/\(teamId)/entity-refs/resolve",
+                                                                 token: token, method: "POST", body: body) else { return nil }
+        let found = Dictionary(read.refs.map { ($0.ref, $0) }, uniquingKeysWith: { first, _ in first })
+        // One the answer leaves out is one the viewer cannot see.
+        return Dictionary(uniqueKeysWithValues: refs.map { ($0, found[$0] ?? .unavailable($0)) })
+    }
+
+    private struct Resolved: Decodable { let refs: [ResolvedEntity] }
+
+    /// Reads the files a question attaches, once: its card counts them and its sheet lists them.
+    /// Returns why they could not be read.
+    @discardableResult
+    func loadAttachments(_ question: BotQuestion) async -> Error? {
+        guard attachments[question.id] == nil, let groups = question.request.files, !groups.isEmpty else { return nil }
+        var files: [TransferDownloadGroup.File] = []
+        for group in groups {
+            do { files += try await transferGroup(group).readyFiles } catch { return error }
+        }
+        attachments[question.id] = files
+        return nil
+    }
+
+    /// "11 attachments", or "Attachments · 11" with a `separator`; without the count until they are
+    /// read, and nil when the question attaches none.
+    func attachmentsLabel(_ question: BotQuestion, separator: String? = nil) -> String? {
+        guard let groups = question.request.files, !groups.isEmpty else { return nil }
+        let title = String(localized: "Attachments")
+        guard let count = attachments[question.id]?.count else { return title }
+        if count == 0 { return nil }
+        if let separator { return "\(title)\(separator)\(count)" }
+        return count == 1 ? String(localized: "1 attachment") : String(localized: "\(count) attachments")
+    }
+
+
     /// Every open question: the listing, less what was answered here. A chat shows them all.
     var list: [BotQuestion] { listed.filter { !answered.contains($0.id) } }
-    /// What the Inbox lists and its badge counts: those not snoozed. One whose time passes is back
-    /// with the next listing.
-    var waiting: [BotQuestion] { BotQuestions.inbox(list, now: .now) }
+    /// What the Inbox lists and its badge counts: those not snoozed, one per computer screen. One whose
+    /// time passes is back with the next listing.
+    var waiting: [BotQuestion] { BotQuestions.inbox(listed, answered: answered, now: .now) }
     /// The Inbox's Snoozed section, soonest back first.
-    var snoozed: [BotQuestion] { BotQuestions.inbox(list, now: .now, snoozed: true) }
+    var snoozed: [BotQuestion] { BotQuestions.inbox(listed, answered: answered, now: .now, snoozed: true) }
 
     /// The question open beside the list, or pushed over it on iPhone.
     var selected: String?
@@ -133,11 +177,22 @@ final class OpenQuestions {
             fields["answeredIn"] = .string("inbox")
             body = .object(fields)
         }
-        await close(question) {
+        let record = inInbox ? nil : SubmittedAnswer(question, answer: answer, at: .now)
+        if let record { answeredCards[record.id] = question; submitted.append(record) }
+        let sent = await close(question) {
             _ = try await AgentChatAPI.send(
                 "POST", "agent/conversations/\(question.sessionId)/decisions/\(question.request.id)/answer",
                 query: [URLQueryItem(name: "teamId", value: self.teamId)], token: self.token, body: body)
         }
+        if sent { drafts[question.id] = nil } else if let record { answeredCards[record.id] = nil; submitted.removeAll { $0.id == record.id } }
+    }
+
+    /// A question's secret reached the runtime, which answers it: its card gives way to a line that says so.
+    func saved(_ question: BotQuestion, note: String) async {
+        submitted.append(SubmittedAnswer(id: question.request.id, note: note, at: .now))
+        answered.insert(question.id)
+        failures[question.id] = nil
+        await refresh()
     }
 
     /// Closes a question unanswered: the agent that asked is told it was dismissed, and why when
@@ -167,17 +222,21 @@ final class OpenQuestions {
     }
 
     /// Hides the question and, in the Inbox, opens the next one, then sends the reply.
-    private func close(_ question: BotQuestion, _ request: () async throws -> Void) async {
+    /// False when it was refused.
+    @discardableResult
+    private func close(_ question: BotQuestion, _ request: () async throws -> Void) async -> Bool {
         if selected == question.id { selected = next(after: question.id) }
         answered.insert(question.id)
         failures[question.id] = nil
         do {
             try await request()
+            return true
         } catch {
             answered.remove(question.id)
             failures[question.id] = error.localizedDescription
             // Back to it, with why, unless another question is open by now.
             if selected == nil { selected = question.id }
+            return false
         }
     }
 }

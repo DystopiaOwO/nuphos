@@ -109,7 +109,7 @@ export const formScenario = {
       )
       // The Nuphos browser runs on this computer, so the person lets the Task use it.
       // An earlier scenario's Task keeps its own composer, inert, behind this one.
-      await page.locator('button[title^="Computers"]:not([inert])').last().click()
+      await page.getByRole('button', { name: 'Computers', exact: true }).last().click()
       const all = page.getByRole('menu').getByRole('switch')
 
       await all.waitFor()
@@ -125,8 +125,16 @@ export const formScenario = {
 
       if (!kept) throw new Error('The card lost what was typed when the turn ended')
       await page.getByRole('button', { name: 'Send securely' }).filter({ visible: true }).click()
-      // Submitting the card is all the person does: the agent carries on from the saved files.
-      await until('the agent to fill the form', async () => events().length === 2)
+      // The agent carries on from the saved files. Nuphos asks before each browser call, and
+      // the person approves each one; the values never show on those cards.
+      await until('the agent to fill the form', async () => {
+        const approve = page.getByRole('button', { name: 'Approve once', exact: true })
+        const shown = approve.filter({ visible: true })
+
+        if ((await shown.count()) > 0) await shown.first().click()
+
+        return events().length === 2
+      })
 
       const [elsewhere, filled] = events()
 

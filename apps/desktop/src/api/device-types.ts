@@ -81,6 +81,8 @@ export type LocalAgentState = {
   available: boolean
   /** This computer lists it; one it does not is only read, so its own sign-in can be offered. */
   adopted: boolean
+  /** Not listed, and its host can list it with the sign-in the computer's own CLI has. */
+  adoptable?: true
   online: boolean
   error?: string
   cli: AgentCliStatus | null
@@ -122,6 +124,8 @@ export type LocalRuntimeState = {
   connection?: 'online' | 'reconnecting' | 'superseded' | 'revoked'
   customProviders?: Partial<Record<CustomProviderAgent, CustomProviderSaved>>
   customAgent?: CustomAgentInput
+  /** Whether the owner may set it from another device. */
+  customAgentRemote?: boolean
   /** Each added OpenCode's own provider, by instance id. */
   instanceProviders?: Record<string, CustomProviderSaved>
   deviceId?: string
@@ -187,6 +191,8 @@ export type AgentDevice = {
    *  everyone else it is shared with may do the same: the backend still sends 'manage' to former
    *  managers and 'use' to the rest only so released apps behave as before. */
   access?: 'use' | 'manage' | 'owner'
+  /** Whether the viewer may remove it, or delete it when it is a Box. Missing from older backends. */
+  canDelete?: boolean
   /** Who owns it: whoever added a person's computer or created a cloud computer. */
   ownerUserId?: string
   /** For the owner: when and from where the host last reported in. */
@@ -197,6 +203,8 @@ export type AgentDevice = {
   desktops?: { display: number; sessionId: string; title: string }[]
   desktopRuntimeId?: string // The viewer's own computer: the runtime id that opens its screen.
   app?: { version: string; update?: { version: string; ready: boolean } } // The viewer's other computer's Nuphos Desktop.
+  customAgentRemote?: boolean // The viewer's own computer: it lets them add a Custom ACP from here.
+  customProviders?: string[] // The agents on it whose custom provider can be set from here.
   outdated?: 'desktop' | 'cli' // Which Nuphos on it is older than the backend supports.
   /** Whether it updates itself when idle or reclaims memory under pressure; absent on older hosts. */
   autoInstall?: boolean
@@ -209,6 +217,19 @@ export type AgentDeviceList = {
   boxAvailable?: boolean
   /** Whether the viewer may create a Box in the team asked about: only its administrators. */
   canCreateBox?: boolean
+}
+
+/** A computer in the team as its administrators see it, whoever's it is and whether they still are a member. */
+export type TeamComputer = {
+  deviceId: string
+  ownerUserId: string
+  ownerIsMember: boolean
+  label: string
+  platform: string
+  createdAt: string
+  lastSeenAt?: string
+  /** Rented from Nuphos: deleted for good, where a member's own computer only leaves the team. */
+  box?: true
 }
 
 export type BoxSize = { vcpus: number; memMiB: number }

@@ -3,15 +3,20 @@ import { ObjectId } from 'mongodb'
 
 import { useAgentDb } from '@/lib/test/doubles/agent-db'
 import { useModels } from '@/lib/test/doubles/models'
-import { createFakeInstructionsCollection } from '@/lib/test/fake-instructions-collection'
+import {
+  createFakeInstructionsCollection,
+  createFakeInstructionSwitches,
+} from '@/lib/test/fake-instructions-collection'
 
 import type { AgentInstruction } from '@/models'
 
 const TEAM_ID = new ObjectId()
 const collection = createFakeInstructionsCollection()
+const switches = createFakeInstructionSwitches()
 let failReads = false
 
 useModels({
+  agentInstructionSwitches: () => switches,
   agentInstructions: () => {
     if (failReads) throw new Error('mongo down')
 
@@ -44,6 +49,13 @@ useAgentDb({
           title: 'Release Helper',
           avatar: '07-ada',
           instructions: 'Ship on Fridays.',
+        },
+        'child-session': { sessionId, title: 'Fix the build', parentSessionId: 'bot-session' },
+        'nested-bot-session': {
+          sessionId,
+          title: 'Helper',
+          avatar: '07-ada',
+          parentSessionId: 'bot-session',
         },
         'task-session': {
           sessionId,
@@ -81,6 +93,7 @@ function seed(overrides: Partial<AgentInstruction>): void {
 
 beforeEach(() => {
   collection.reset()
+  switches.reset()
   failReads = false
 })
 
@@ -131,6 +144,26 @@ describe('loadInstructionsBlock', () => {
     expect(block?.indexOf('First team rule')).toBeLessThan(block?.indexOf('Second team rule') ?? -1)
   })
 
+  test('loads nothing from a scope that was turned off, and keeps what is saved', async () => {
+    seed({ title: 'Team rule' })
+    seed({ scope: 'personal', userId: 'user-a', title: 'Mine' })
+    switches.ids.add(`${TEAM_ID.toHexString()}:team`)
+
+    const teamOff = await loadInstructionsBlock(TEAM_ID.toHexString(), 'user-a')
+
+    expect(teamOff).not.toContain('Team rule')
+    expect(teamOff).toContain('### Mine')
+
+    switches.ids.add(`${TEAM_ID.toHexString()}:user-a`)
+
+    expect(await loadInstructionsBlock(TEAM_ID.toHexString(), 'user-a')).toBeNull()
+    expect(collection.docs).toHaveLength(2)
+
+    switches.reset()
+
+    expect(await loadInstructionsBlock(TEAM_ID.toHexString(), 'user-a')).toContain('Team rule')
+  })
+
   test('skips personal snippets when there is no acting user', async () => {
     seed({ scope: 'personal', userId: 'user-a', title: 'Mine' })
 
@@ -158,6 +191,26 @@ describe('Bot identity', () => {
 
   test('a Task gets no Bot section, even with stored instructions', async () => {
     expect(await loadInstructionsBlock(TEAM_ID.toHexString(), 'user-a', 'task-session')).toBeNull()
+  })
+
+  test('a Task is told it is its parent’s call, and which conversation that is', async () => {
+    const block = await loadInstructionsBlock(TEAM_ID.toHexString(), undefined, 'child-session')
+
+    expect(block).toContain('one call made by your parent conversation (threadId bot-session)')
+    expect(block).toContain('When your parent is a Bot, you are that Bot')
+  })
+
+  test('a Bot under a parent reports to it without being told it is that Bot', async () => {
+    const block = await loadInstructionsBlock(
+      TEAM_ID.toHexString(),
+      undefined,
+      'nested-bot-session',
+    )
+
+    expect(block).toContain('Your parent conversation is threadId bot-session.')
+    expect(block).toContain('report_task')
+    expect(block).not.toContain('You are a Task')
+    expect(block).not.toContain('you are that Bot')
   })
 
   test('a Bot delegates work to sub-Tasks by default; a plain conversation is not told to', () => {

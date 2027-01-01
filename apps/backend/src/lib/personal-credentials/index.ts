@@ -1,5 +1,4 @@
-// Personal Credentials: a member's own GitHub / Linear / Google grant. Connect,
-// list and disconnect live here; the agent-facing handout is in ./handout.
+// A member's own GitHub / Linear / Google grant: connect, list, disconnect (handout: ./handout).
 import { createHash, randomBytes } from 'node:crypto'
 
 import { ObjectId } from 'mongodb'
@@ -16,6 +15,7 @@ import {
   personalCredentials,
 } from '@/models'
 
+import { retryOnDuplicate, rowsReplacedBy, signInFields } from './account-key'
 import { stagedComposioConnection, startComposioConnection } from './composio'
 import { callbackUrl, exchangeGrant, notConfigured } from './exchange'
 import { googleTeamFor, isGoogleProvider } from './google'
@@ -26,11 +26,7 @@ import { isTeamScoped } from './team-scoped'
 import { revokeQuietly } from './revoke'
 import { seal } from './seal'
 
-import type {
-  PersonalCredential,
-  PersonalCredentialPendingOAuth,
-  PersonalCredentialProvider,
-} from '@/models'
+import type { PersonalCredentialProvider } from '@/models'
 
 const PENDING_TTL_MS = 10 * 60 * 1000
 const LINEAR_SCOPE = 'read,write'
@@ -238,52 +234,53 @@ export async function claimPersonalCredential(
     expiresAt: { $gt: new Date() },
   })
 
-  if (!ready?.staged) {
+  const staged = ready?.staged
+
+  if (!staged) {
     throw new AppError(404, 'oauth_not_ready', 'No approved connection is waiting for this request')
   }
   const now = new Date()
   // Switching between a team-client grant and a Composio connection drops the other's fields, and a reconnect clears the flag.
   const other: Record<string, ''> = {
     reconnectRequiredAt: '',
-    ...(ready.staged.composioAccountId ? { encryptedAccessToken: '' } : { composioAccountId: '' }),
+    revokeStartedAt: '',
+    ...(staged.composioAccountId ? { encryptedAccessToken: '' } : { composioAccountId: '' }),
   }
-  // Reconnecting replaces only the same account: its provider id, or for Composio (whose
-  // connected-account id is new each time) its login. Another account of the member is kept.
-  // If Google's profile lookup failed, the shared placeholder is not an account identity.
-  const same =
-    ready.staged.composioAccountId && ready.staged.login !== 'Google account'
-      ? { login: ready.staged.login, composioAccountId: { $exists: true } }
-      : { providerUserId: ready.staged.providerUserId }
+  const owned = { userId, provider, ...(staged.teamId ? { teamId: staged.teamId } : {}) }
   const newId = new ObjectId()
-  const previous = await personalCredentials().findOneAndUpdate(
-    {
-      userId,
-      provider,
-      ...(ready.staged.teamId ? { teamId: ready.staged.teamId } : {}),
-      ...same,
-    },
-    {
-      $set: { ...ready.staged, updatedAt: now },
-      $unset: other,
-      $setOnInsert: { _id: newId, createdAt: now },
-    },
-    { upsert: true, returnDocument: 'before' },
+  const replaced = await rowsReplacedBy(userId, staged, provider)
+  const previous = await retryOnDuplicate(() =>
+    personalCredentials().findOneAndUpdate(
+      { ...owned, ...replaced.same },
+      {
+        $set: { ...staged, ...signInFields(staged, provider), updatedAt: now },
+        $unset: other,
+        $setOnInsert: { _id: newId, createdAt: now },
+      },
+      // A row already on the team's client sorts first: its provider id is unique.
+      { upsert: true, returnDocument: 'before', sort: { composioAccountId: 1 } },
+    ),
   )
-
   // Google revokes a member's whole grant to one client, so a replaced Google
   // grant (always the same team's client) is left alone: revoking it would end
   // the new one. A replaced Composio connection is its own and is deleted.
   const replacedConnection =
-    previous?.composioAccountId && previous.composioAccountId !== ready.staged.composioAccountId
+    previous?.composioAccountId && previous.composioAccountId !== staged.composioAccountId
 
   if (previous && (!isTeamScoped(provider) || replacedConnection)) void revokeQuietly(previous)
+  // Earlier versions kept both connections of one account; an unused Composio one goes now.
+  const leftover =
+    replaced.composio &&
+    (await personalCredentials().findOneAndDelete({ ...owned, ...replaced.composio }))
+
+  if (leftover) void revokeQuietly(leftover)
 
   return {
     id: (previous?._id ?? newId).toHexString(),
     provider,
-    login: ready.staged.login,
-    workspaceName: ready.staged.workspaceName ?? null,
-    teamId: ready.staged.teamId ?? null,
+    login: staged.login,
+    workspaceName: staged.workspaceName ?? null,
+    teamId: staged.teamId ?? null,
     connectedAt: (previous?.createdAt ?? now).toISOString(),
     status: 'connected',
   }
@@ -296,3 +293,4 @@ function sha256(value: string): string {
 export { deleteAllPersonalCredentials, deletePersonalCredential } from './revoke'
 export * from './handout'
 export type { PersonalToken } from './handout'
+export * from './team-handout'

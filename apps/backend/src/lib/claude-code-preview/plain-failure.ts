@@ -1,51 +1,33 @@
 import { AppError } from '@/lib/errors'
 
-import { runtimeProductStateMessage } from './openab-acp-errors'
+import {
+  AGENT_CLI_UNSTARTABLE,
+  CODEX_ACCOUNT_UNCHECKED,
+  COMPACTION_THRASH,
+  CONTEXT_TOO_LONG,
+  HISTORY_BEYOND_COMPACTION,
+  MODEL_UNAVAILABLE,
+  OPENCODE_START_COLLISION,
+  PROVIDER_UNREACHABLE,
+} from './failure-words'
+import { runtimeProductStateMessage, turnFailureCause } from './openab-acp-errors'
 
 export const CONTEXT_TOO_LONG_MESSAGE =
   'This conversation is too long for the model. Start a new Task, or switch to a model with a larger context.'
+export const HISTORY_STARTED_OVER_MESSAGE =
+  'This conversation grew too long for the model. Your next message continues from its recent history. If this happens again, send a shorter message or switch to a model with a larger context.'
 export const MODEL_UNAVAILABLE_MESSAGE =
   "This model isn't available through the agent's current API endpoint or key. Pick another model, or check the endpoint's model list."
 export const PROVIDER_UNREACHABLE_MESSAGE =
-  "This computer couldn't reach the model provider's API. Check its network, proxy or VPN, then resend your message."
+  "This computer couldn't reach the model provider's API. Check its network, proxy, VPN or API base URL, or switch to another computer if you have one, then resend your message."
 export const AGENT_CLI_UNSTARTABLE_MESSAGE =
   "This runtime couldn't start on its computer. Switch this Bot to another runtime, or reinstall it there from its official installer, then resend your message."
+export const COMPACTION_THRASH_MESSAGE =
+  'The agent stopped because its context kept filling up again right after being summarized, usually because of very large files or tool results. Ask it to read them in smaller parts, or start a new Task.'
+const CODEX_ACCOUNT_UNCHECKED_MESSAGE =
+  "Codex couldn't check your ChatGPT account. Resend your message. If it keeps failing, check this computer's network, proxy or VPN, and whether Codex works there on its own."
 const OPENCODE_START_COLLISION_MESSAGE =
   "OpenCode couldn't start, usually because several OpenCode sessions on this computer started at once and collided while preparing its local data. Resend your message; it usually works the second time. If it keeps failing, update OpenCode on that computer or switch this Bot to another runtime."
-
-/**
- * How each provider words a prompt over its model's context, through any adapter. DeepSeek
- * caps a request's text at 8 MB, which a long conversation can reach before its token limit, and
- * the agent's CLI gives up when even compacting the history would not fit.
- */
-const CONTEXT_TOO_LONG =
-  /context_length_exceeded|exceeds? the (?:model(?:['’]s)? )?context (?:limit|length|window)|maximum context length|prompt is too long|out of room in the model['’]s context window|total text input size exceeds|conversation history too large to compact/iu
-/** How providers and proxies word a model they do not serve: LiteLLM, Anthropic, OpenAI. */
-const MODEL_UNAVAILABLE =
-  /Invalid model name passed in model=|not_found_error[^}]*"model: |model_not_found|The model `[^`]+` does not exist/iu
-/**
- * The agent's CLI could not connect to its provider's API: Claude Code's `Unable to connect to
- * API (<code>)` for a TLS failure, a reset or a timeout, which the computer's own network,
- * proxy or VPN causes.
- */
-const PROVIDER_UNREACHABLE = /\bUnable to connect to API \((?:EPROTO|ECONNRESET|ETIMEDOUT)\)/u
-/**
- * Node's refusal to start the agent's CLI: missing, not executable, not a program (npm's
- * placeholder claude.exe before its postinstall ran, which Windows reports as UNKNOWN), or a
- * Windows .cmd spawned without a shell. Node names the path when it has one, npm's `codex`
- * wrapper names the platform package it cannot find, and the Claude Agent SDK checks the file
- * before it spawns; another program an agent spawns is not its CLI.
- */
-const AGENT_CLI_UNSTARTABLE =
-  /\bspawn (?:[^\n]*[\\/](?:codex|claude)(?:\.exe)? )?(?:EINVAL|ENOENT|EACCES|UNKNOWN)\b|\bMissing optional dependency @openai\/codex-|\bClaude Code native binary\b/u
-/**
- * OpenCode 2.x's `opencode acp` when the server it starts first exits before it is ready. Its
- * stderr, the real cause, is dropped; the usual one is several OpenCode processes on one data
- * directory racing its database migration on their first start after an update, which a
- * resend gets past. Unlike a CLI that cannot start, the install is not broken, so this is not
- * a lasting setup failure.
- */
-const OPENCODE_START_COLLISION = /\bStandalone server exited before reporting readiness\b/u
 
 /** The sentence for each failure the user's own setup caused. */
 export const USER_SETUP_MESSAGE = {
@@ -61,6 +43,12 @@ const said = (error: unknown, pattern: RegExp) => {
 
   return false
 }
+
+/** Either way Codex's lookup of the ChatGPT account's workspace fails. */
+export const codexAccountLookupFailed = (error: unknown) =>
+  said(error, /\bworkspace routing discovery (?:failed|timed out)\b/u)
+
+export const historyBeyondCompaction = (error: unknown) => said(error, HISTORY_BEYOND_COMPACTION)
 
 /**
  * A failure the user's own setup caused: a conversation too long for the model, a model the
@@ -81,13 +69,21 @@ export function userSetupFailure(error: unknown): keyof typeof USER_SETUP_MESSAG
  * The provider's own text stays in the logs.
  */
 export function plainTurnFailure(error: unknown): string | undefined {
+  if (historyBeyondCompaction(error)) return HISTORY_STARTED_OVER_MESSAGE
   const setup = userSetupFailure(error)
 
   if (setup) return USER_SETUP_MESSAGE[setup]
+  if (said(error, COMPACTION_THRASH)) return COMPACTION_THRASH_MESSAGE
   if (said(error, OPENCODE_START_COLLISION)) return OPENCODE_START_COLLISION_MESSAGE
+  if (said(error, CODEX_ACCOUNT_UNCHECKED)) return CODEX_ACCOUNT_UNCHECKED_MESSAGE
 
   // attachmentFailure's message already names the file and what to change.
   return error instanceof AppError && error.code === 'attachment_failed'
     ? error.message
     : runtimeProductStateMessage(error)
+}
+
+/** The known cause that ended a turn; `cli` is the agent's CLI failing to start. */
+export function interruptedTurnCause(error: unknown) {
+  return userSetupFailure(error) === 'agent_cli_unstartable' ? 'cli' : turnFailureCause(error)
 }

@@ -205,10 +205,25 @@ test('a host that refuses to open on connecting says why instead of answering no
   await expect(
     runtimeDesktopTarget('team', 'owner', 'chat', '2', presence, undefined, refuse),
   ).rejects.toMatchObject({ status: 409, message: 'Screen Recording is not allowed yet' })
-  // A desktop the host still lists connects though the reopen failed.
+  // A pool desktop the host still lists connects: it can be running though its panel is not.
   await presence.put('owner', 'box', { conn: 'conn', status, seenAt: Date.now() })
   expect(
     await runtimeDesktopTarget('team', 'owner', 'chat', '2', presence, undefined, refuse),
+  ).toMatchObject({ sessionId: 'chat', display: 2 })
+  // A Mac still lists the session for three minutes after its last viewer, with no screen behind it.
+  await presence.put('owner', 'box', {
+    conn: 'conn',
+    status: { ...status, ownScreen: true },
+    seenAt: Date.now(),
+  })
+  await expect(
+    runtimeDesktopTarget('team', 'owner', 'chat', '2', presence, undefined, refuse),
+  ).rejects.toMatchObject({ status: 409, message: 'Screen Recording is not allowed yet' })
+  // No answer in time is not a refusal: a desktop the host lists still connects.
+  expect(
+    await runtimeDesktopTarget('team', 'owner', 'chat', '2', presence, undefined, async () => {
+      throw new AppError(504, 'agent_instance_timeout', 'The computer did not answer in time.')
+    }),
   ).toMatchObject({ sessionId: 'chat', display: 2 })
 })
 
@@ -384,17 +399,23 @@ test('a computer with no agent still opens its own desktop, for its owner in its
 
   const app = { version: '0.120.0', update: { version: '0.121.0', ready: true } }
 
-  await report({ desktopOpen: true, app })
+  await report({ desktopOpen: true, app, customAgentRemote: true, customProviders: ['codex'] })
   // 0.120.0 is older than the oldest supported Desktop, which everyone who sees it is told.
   expect(await ownComputer(mac, 'owner', presence)).toEqual({
     desktopRuntimeId: own.runtimeId,
     app,
+    customAgentRemote: true,
+    customProviders: ['codex'],
     outdated: 'desktop',
   })
   expect(await openRuntimeDesktop('team', 'owner', own, { presence, open })).toEqual({ display: 0 })
   expect(opened).toEqual(['owner'])
   // Only its own person: not a teammate it is shared with, nor anyone naming it as theirs.
-  expect(await ownComputer(mac, 'mate', presence)).toEqual({ outdated: 'desktop' })
+  // Giving its agents a custom provider is for everyone it is shared with.
+  expect(await ownComputer(mac, 'mate', presence)).toEqual({
+    customProviders: ['codex'],
+    outdated: 'desktop',
+  })
   await refused('mate')
   await refused('mate', { runtimeId: 'local_mate_mac' })
   await expect(runtimeDesktopTarget('team', 'mate', own, '0', presence)).rejects.toThrow(
@@ -413,8 +434,10 @@ test('a computer with no agent still opens its own desktop, for its owner in its
   const boxed = { ...mac, box }
 
   expect(await ownComputer(boxed, 'owner', presence)).toEqual({
+    customAgentRemote: true,
     desktopRuntimeId: own.runtimeId,
     app,
+    customProviders: ['codex'],
     outdated: 'desktop',
   })
   expect(await openRuntimeDesktop('team', 'owner', own, { presence, open })).toEqual({ display: 0 })
@@ -465,6 +488,29 @@ test("a team Box's own desktop opens for everyone it is shared with there; anyon
       (await ownComputer({ ...device, managesBox: true }, viewer, presence)).desktopRuntimeId,
     ).toBe(mac.runtimeId)
   expect((await ownComputer(device, 'member', presence)).desktopRuntimeId).toBeUndefined()
+})
+
+test('only the owner of a computer hears it takes a Custom ACP, a Box by who made it', async () => {
+  await presence.claim('owner', 'mac', 'conn')
+  await presence.put('owner', 'mac', {
+    conn: 'conn',
+    status: { agents: {}, customAgentRemote: true } as unknown as LocalRuntimeStatus,
+    seenAt: Date.now(),
+  })
+  const heard = async (viewer: string, box?: { teamId: string; createdBy: string }) =>
+    (
+      await ownComputer(
+        { userId: 'owner', deviceId: 'mac', managesBox: Boolean(box), ...(box && { box }) },
+        viewer,
+        presence,
+      )
+    ).customAgentRemote
+
+  expect(await heard('owner')).toBe(true)
+  expect(await heard('member')).toBeUndefined()
+  expect(await heard('maker', { teamId: 'team', createdBy: 'maker' })).toBe(true)
+  // Whoever connected a Box before it changed hands is not its owner.
+  expect(await heard('owner', { teamId: 'team', createdBy: 'maker' })).toBeUndefined()
 })
 
 const b64 = (bytes: number[] | Buffer) => Buffer.from(bytes).toString('base64')

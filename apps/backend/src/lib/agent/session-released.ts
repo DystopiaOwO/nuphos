@@ -7,7 +7,6 @@ import { logError, logEvent } from '@/lib/observability'
 import { claimRun } from '@/lib/redis'
 
 import { getConversationBySessionId } from './db'
-import { enqueuePendingUserMessage } from './pending-messages'
 import {
   hasQueuedTranscriptMessage,
   requeuePendingAtHead,
@@ -15,6 +14,11 @@ import {
 } from './pending-queue'
 
 import type { PendingUserMessage } from './pending-message-types'
+
+// Not ours to page on: the provider's rate limit clears on its own, and a removed or unshared
+// runtime is its owner's to restore.
+export const isOwnersOrProvidersToClear = (error: unknown): boolean =>
+  isUpstreamRateLimit(error) || (error instanceof AppError && error.code === 'runtime_not_found')
 
 type QueuedTurnStarter = (userId: string, sessionId: string, released: boolean) => Promise<void>
 
@@ -59,7 +63,7 @@ function start(userId: string, sessionId: string, released = false): void {
         'agent.pending_messages.queued_turn_failed',
         error,
         { ...fields, team_id: team?.teamId },
-        isUpstreamRateLimit(error) ? 'warn' : 'error',
+        isOwnersOrProvidersToClear(error) ? 'warn' : 'error',
       )
     }
   })
@@ -105,31 +109,48 @@ export function queuedTurnSettled(userId: string, sessionId: string): void {
  * release that follows. Only the head's count sets that wait. A head held by
  * the usage limit says so, with its reset when known, until its next try.
  * `waiting` when the head never left the queue (requeuePendingAtHead).
+ * `offlineSince` only from a try that found the computer away or the account
+ * lookup failing: any other try got past both, so an earlier wait is over.
  */
 export async function requeueTurnQueue(
   userId: string,
   sessionId: string,
   carried: PendingUserMessage[],
   queued?: PendingUserMessage,
-  usage?: PendingUserMessage['usageHold'] | false,
-  waiting = false,
+  {
+    usage,
+    waiting = false,
+    offlineSince,
+  }: {
+    usage?: NonNullable<PendingUserMessage['usageHold']> | false
+    waiting?: boolean
+    offlineSince?: string
+  } = {},
 ): Promise<void> {
+  const behind = carried.map((entry) => ({ ...entry, offlineSince: undefined }))
+
   if (!queued) {
-    for (const entry of carried) await enqueuePendingUserMessage(userId, sessionId, entry)
+    await requeuePendingAtHead(userId, sessionId, behind, { unlessWaiting: true })
 
     return
   }
-  const attempts = (queued.attempts ?? 0) + 1
+  // A try that found the computer away is no refusal: the count starts over.
+  const attempts = offlineSince ? 1 : (queued.attempts ?? 0) + 1
   const now = Date.now()
   // Each try reads the whole history. A runtime still refusing after a few quick
   // ones is busy for minutes, so every replica's backstop and retry wait it out.
   // A known end of the wait, such as a usage reset, is waited out from the first try.
-  const waited = !queued.offlineSince && attempts >= QUICK_REFUSALS
+  const waited = attempts >= QUICK_REFUSALS
   const reset = Math.min(Date.parse((usage || undefined)?.until ?? ''), now + USAGE_WAIT_MS)
-  const retryAfter =
-    reset > now
-      ? new Date(reset).toISOString()
-      : (waited && new Date(now + REFUSED_WAIT_MS).toISOString()) || undefined
+  const resetAhead = reset > now
+  // Out of usage with no reset ahead, each wait doubles, up to the hourly look. Only
+  // such refusals in a row count, not the busy tries or known resets before them.
+  const unknownTries = usage && !resetAhead ? (queued.usageHold?.unknownTries ?? 0) + 1 : 0
+  const doublings = Math.max(0, unknownTries - QUICK_REFUSALS)
+  const wait = Math.min(REFUSED_WAIT_MS * 2 ** doublings, USAGE_WAIT_MS)
+  const retryAfter = resetAhead
+    ? new Date(reset).toISOString()
+    : (waited && new Date(now + wait).toISOString()) || undefined
 
   // A refused turn already closed its stream with `queued` + `atlas-stream-done`,
   // and clients ignore any activeRun whose streamId already ended. Rotate the
@@ -150,11 +171,12 @@ export async function requeueTurnQueue(
         attempts,
         retryAfter,
         refusedAt: retryAfter && new Date(now).toISOString(),
-        usageHold: usage || undefined,
+        usageHold: usage ? { ...usage, ...(unknownTries && { unknownTries }) } : undefined,
+        offlineSince,
       },
-      ...carried.map((entry) => ({ ...entry, attempts: (entry.attempts ?? 0) + 1 })),
+      ...behind.map((entry) => ({ ...entry, attempts: (entry.attempts ?? 0) + 1 })),
     ],
-    waiting,
+    { waiting },
   )
 }
 

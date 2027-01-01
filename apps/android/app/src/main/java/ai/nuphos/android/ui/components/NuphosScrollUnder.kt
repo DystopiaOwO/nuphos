@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Dp
@@ -134,18 +135,18 @@ enum class NuphosFadeEdge { Top, Bottom }
  */
 object NuphosEdgeFadeDefaults {
     /** Wash alpha at the screen edge; dense enough that text scrolled under the status bar does not read. */
-    const val EDGE_ALPHA = 0.94f
+    const val EDGE_ALPHA = 1f
     /** Wash alpha halfway down the bar. */
-    const val MID_ALPHA = 0.72f
+    const val MID_ALPHA = 0.97f
     /** Fraction of the bar over which the blur stays full before it fades out. */
-    const val BLUR_HOLD = 0.5f
+    const val BLUR_HOLD = 0.7f
     val BlurRadius = 24.dp
     /**
      * The clear band a floating composer keeps above its card, inside its bottom edge fade, so the transcript
      * fades out before the card (iOS's scroll edge effect reaches above a `safeAreaInset` composer) and the
      * last message rests this far clear of it.
      */
-    val ComposerFadeBand = 32.dp
+    val ComposerFadeBand = 20.dp
 }
 
 /**
@@ -201,7 +202,7 @@ fun Modifier.nuphosBackdropEdgeFade(
             drawRect(
                 Brush.verticalGradient(
                     0f to tint.copy(alpha = NuphosEdgeFadeDefaults.EDGE_ALPHA),
-                    0.5f to tint.copy(alpha = NuphosEdgeFadeDefaults.MID_ALPHA),
+                    0.88f to tint.copy(alpha = NuphosEdgeFadeDefaults.MID_ALPHA),
                     1f to tint.copy(alpha = 0f),
                     startY = fromY,
                     endY = toY,
@@ -223,8 +224,7 @@ fun NuphosComposerFadeBand(canvas: Color) {
             // Eased rather than linear, so neither end of the band reads as an edge.
             .background(Brush.verticalGradient(
                 0f to canvas.copy(alpha = 0f),
-                0.35f to canvas.copy(alpha = 0.3f),
-                0.7f to canvas.copy(alpha = 0.78f),
+                0.5f to canvas.copy(alpha = 0.7f),
                 1f to canvas,
             ))
             .testTag("composer-fade-band"),
@@ -236,6 +236,22 @@ fun NuphosComposerFadeBand(canvas: Color) {
  * rows are not covered at rest (iOS's scroll edge insets). Zero where nothing floats over the content.
  */
 val LocalNuphosChromeInsets = compositionLocalOf { PaddingValues(0.dp) }
+
+/**
+ * For a control pinned to the bottom of the content: it is left out while its top would be under the bars over the
+ * content, and is back once there is room, as iOS's `latestButton` (TranscriptList.swift). Goes after the padding
+ * that lifts the control off the bottom edge.
+ */
+@Composable
+internal fun Modifier.nuphosClearOfTopBar(): Modifier {
+    val bar = LocalNuphosChromeInsets.current.calculateTopPadding()
+    return layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        layout(placeable.width, placeable.height) {
+            if (constraints.maxHeight - placeable.height >= bar.roundToPx()) placeable.place(0, 0)
+        }
+    }
+}
 
 /**
  * A Scaffold's content that runs under its top bar: it takes the scaffold's [padding] everywhere except the top,

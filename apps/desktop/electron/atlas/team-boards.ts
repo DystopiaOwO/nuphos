@@ -1,5 +1,6 @@
 // Team Boards (#5413): a team's HTML pages and the JSON items they work on, under
-// /teams/:teamId/boards. Viewers read; Editors and Administrators write.
+// /teams/:teamId/boards. On a board the team shares, Viewers read and Editors and
+// Administrators write; a private one or one for named members follows its own access.
 import { call } from './client.ts'
 import { requirePathId } from './request-path.ts'
 
@@ -63,6 +64,27 @@ export async function teamBoardItemDelete(
   version: number,
 ): Promise<void> {
   await call('DELETE', item(teamId, boardId, itemId), { version }, { retry: false })
+}
+
+/** The board's runner scripts and whether each is running; the app has no use for their code. */
+export async function teamBoardRunners(teamId: string, boardId: string) {
+  const data = await call<{ runners: { id: string; running: boolean }[] }>(
+    'GET',
+    `${board(teamId, boardId)}/runners`,
+  )
+
+  return data.runners.map(({ id, running }) => ({ id, running }))
+}
+
+/** Starts one run. Its result lands in the runner's item; one already in flight is a 409. */
+export async function teamBoardRunnerRun(
+  teamId: string,
+  boardId: string,
+  runnerId: string,
+): Promise<void> {
+  const path = `${board(teamId, boardId)}/runners/${requirePathId(runnerId, 'runnerId')}/run`
+
+  await call('POST', path, undefined, { retry: false })
 }
 
 const folders = (teamId: string) => `/teams/${requirePathId(teamId, 'teamId')}/board-folders`

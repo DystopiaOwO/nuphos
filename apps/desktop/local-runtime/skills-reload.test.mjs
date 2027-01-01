@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -76,6 +78,7 @@ async function openSession(t, files) {
     calls,
     workspace,
     links: () => readdirSync(wrapper).sort(),
+    read: (path) => readFileSync(join(wrapper, path), 'utf8'),
     publish: (next) => (current = bundleOf(next)),
     refresh: (afterTurn) => globalThis.nuphosRefreshSkills(agent, { sessionId: 's1' }, afterTurn),
   }
@@ -102,6 +105,28 @@ test('a team skill created mid-conversation is loaded and listed as the turn end
   assert.equal(await session.refresh(), true)
   assert.deepEqual(session.links(), ['nuphos-visualize'])
   assert.equal(session.calls.listed.length, 2)
+})
+
+test('a skill Windows refuses to link is copied, and still follows the team', async (t) => {
+  // What Windows answers while another process has the new directory open.
+  const symlink = fs.symlink
+
+  t.mock.method(fs, 'symlink', (target, path, type) =>
+    type === 'junction'
+      ? Promise.reject(Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' }))
+      : symlink(target, path, type),
+  )
+  syncBuiltinESMExports()
+  t.after(() => {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  })
+  const session = await openSession(t, [file('deploy/SKILL.md', '# Deploy')])
+
+  assert.equal(session.read('deploy/SKILL.md'), '# Deploy')
+  session.publish([file('deploy/SKILL.md', '# Deploy v2')])
+  assert.equal(await session.refresh(), true)
+  assert.equal(session.read('deploy/SKILL.md'), '# Deploy v2')
 })
 
 test('a busy session is retried, and a tree changed on disk is never reloaded', async (t) => {
@@ -179,7 +204,7 @@ test('the Claude adapter re-syncs the skills after every turn, as well as before
     '    const isolated = nuphosSessionHomeEnv(sessionEnv, runtimeEnv)',
     '    ...nuphosSessionHomeEnv(userProvidedOptions?.env),',
     '    async prompt(params) {',
-    '        await globalThis.nuphosRefreshSkills?.(this, params);',
+    '        if (!params.nuphosSteer) await globalThis.nuphosRefreshSkills?.(this, params);',
     '        return run(params)',
     '    }',
   ].join('\n')
@@ -197,6 +222,22 @@ test('the Claude adapter re-syncs the skills after every turn, as well as before
   )
   assert.match(
     patched,
-    /async nuphos_promptTurn\(params\) \{\n\s+await globalThis\.nuphosRefreshSkills\?\.\(this, params\);\n\s+return run\(params\)/u,
+    /async nuphos_promptTurn\(params\) \{\n\s+if \(!params\.nuphosSteer\) await globalThis\.nuphosRefreshSkills\?\.\(this, params\);\n\s+return run\(params\)/u,
   )
+})
+
+test('a session opens while an after-turn reload is still unanswered', async (t) => {
+  const session = await openSession(t, [file('deploy/SKILL.md', '# Deploy')])
+  let asked
+  const reloading = new Promise((resolve) => (asked = resolve))
+
+  session.agent.sessions.s1.query.reloadPlugins = () => {
+    asked()
+
+    return new Promise(() => {})
+  }
+  session.publish([file('report/SKILL.md', '# Report')])
+  void session.refresh(true)
+  await reloading
+  await openSession(t, [file('deploy/SKILL.md', '# Deploy')])
 })

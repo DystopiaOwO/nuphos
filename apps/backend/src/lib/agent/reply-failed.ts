@@ -1,12 +1,20 @@
+import {
+  claudeNotice,
+  runtimeUsageExhaustedMessage,
+  subscriptionRenewNotice,
+  subscriptionRenewUrl,
+} from '@/lib/claude-code-preview/acp-refusal-notice'
+import { PROVIDER_REJECTED } from '@/lib/claude-code-preview/failure-words'
 import { withOutdatedHint } from '@/lib/claude-code-preview/host-minimum-version'
 import { turnFailureCause } from '@/lib/claude-code-preview/openab-acp-errors'
-import { userSetupFailure } from '@/lib/claude-code-preview/plain-failure'
+import { historyBeyondCompaction, userSetupFailure } from '@/lib/claude-code-preview/plain-failure'
+import { outOfUsageUntilReset } from '@/lib/claude-code-preview/runtime-refusal'
 import { runtimeLabel } from '@/lib/claude-code-preview/runtime-provider'
 import { notifyNudge } from '@/lib/push/notify'
 
 import { getConversationBySessionId } from './db'
 import { clearReplyFailed, pushTimelineEvent } from './db/participants'
-import { agentConversations } from './db/shared'
+import { agentConversations, conversationModel } from './db/shared'
 
 import type { AgentConversation } from './db'
 import type { Collection } from 'mongodb'
@@ -42,6 +50,20 @@ async function tellOwnerSignedOut(
   )
 
   if (claimed.modifiedCount === 0) return
+  const name = agent.title || 'Nuphos agent'
+  const renewUrl = subscriptionRenewUrl(error)
+
+  // #7807: signed in, but on a Claude plan that has lapsed; signing in again does not help.
+  if (renewUrl) {
+    notify([agent.userId], {
+      sessionId: agent.sessionId,
+      teamId: agent.teamId,
+      title: 'Bot’s Claude plan ended',
+      body: `${name} could not reply in a channel. ${subscriptionRenewNotice(renewUrl)}`,
+    })
+
+    return
+  }
   const label = agent.agentRuntime ? `${runtimeLabel(agent.agentRuntime)} ` : ''
   const reason = withOutdatedHint(`its ${label}sign-in is no longer valid.`, error)
 
@@ -49,39 +71,44 @@ async function tellOwnerSignedOut(
     sessionId: agent.sessionId,
     teamId: agent.teamId,
     title: 'Bot signed out',
-    body: `${agent.title || 'Nuphos agent'} could not reply in a channel: ${reason ?? ''} Sign the agent in again.`,
+    body: `${name} could not reply in a channel: ${reason ?? ''} Sign the agent in again.`,
   })
 }
 
 /** When the agent's spent usage is back, if its runtime reports it. */
 export async function usageResetsAtOf(
-  agent: Pick<AgentConversation, 'teamId' | 'userId' | 'runtimeId'>,
+  agent: Pick<
+    AgentConversation,
+    'teamId' | 'userId' | 'runtimeId' | 'claudeCodePreview' | 'initialSessionConfig'
+  >,
 ): Promise<string | undefined> {
   if (!agent.teamId || !agent.runtimeId) return undefined
   // Lazy so importing this does not pull in the runtime graph.
   const { usageResetsAt } = await import('@/lib/claude-code-preview/runtime-catalog')
 
-  return usageResetsAt(agent.teamId, agent.userId, agent.runtimeId)
+  return usageResetsAt(agent.teamId, agent.userId, agent.runtimeId, conversationModel(agent))
 }
 
 /** How long after such a failure a post does not wake the agent: another try then finds it fixed or fails once more. */
-const TOO_LONG_QUIET_MS = 10 * 60_000
+const QUIET_MS = 10 * 60_000
 
 /**
- * Whether the agent's last turn in the channel failed as too long for its model a moment ago
- * (#6296). Every turn would fail the same until it is moved or its session is replaced, so a
- * post does not wake it to fail again, and nothing has to clear the record for it to be woken.
+ * Whether the agent's last turn in the channel failed a moment ago as the next would: too long for
+ * its model (#6296), until it is moved or its session is replaced, or rejected by its provider. A
+ * post does not wake it to fail again, and nothing has to clear the record for it to be woken. A
+ * person's post still tries a rejected one: they may have fixed it, and they wait for an answer.
  */
-export const lastTurnTooLong = (
+export const lastTurnFailsAgain = (
   channel: Pick<AgentConversation, 'timelineEvents'>,
   agentId: string,
+  fromAgent: boolean,
 ) =>
   channel.timelineEvents?.some(
     (event) =>
       event.kind === 'agent_reply_failed' &&
       event.agentId === agentId &&
-      event.cause === 'context_too_long' &&
-      Date.now() - new Date(event.at).getTime() < TOO_LONG_QUIET_MS,
+      (event.cause === 'context_too_long' || (fromAgent && event.cause === 'provider_rejected')) &&
+      Date.now() - new Date(event.at).getTime() < QUIET_MS,
   ) === true
 
 /**
@@ -93,7 +120,22 @@ export async function noteReplyFailed(
   agentId: string,
   error: unknown,
   notify = notifyNudge,
+  gaveUp = false,
 ) {
+  // A limit that resets holds the queue instead, and the Bot's presence reads that,
+  // until the queue gives up on it.
+  const spent =
+    Boolean(runtimeUsageExhaustedMessage(error)) && (gaveUp || !outOfUsageUntilReset(error))
+  // A history beyond compaction has had its session replaced, so the next post must wake the agent.
+  const cause =
+    userSetupFailure(error) === 'context_too_long' && !historyBeyondCompaction(error)
+      ? 'context_too_long'
+      : spent
+        ? 'usage_limit'
+        : PROVIDER_REJECTED.test(claudeNotice(error) ?? '')
+          ? 'provider_rejected'
+          : undefined
+
   try {
     await clearReplyFailed(channelId, agentId)
     await agentConversations().updateOne(
@@ -104,7 +146,7 @@ export async function noteReplyFailed(
           at: new Date(),
           actorId: 'system',
           agentId,
-          ...(userSetupFailure(error) === 'context_too_long' && { cause: 'context_too_long' }),
+          ...(cause && { cause }),
         }),
       },
     )

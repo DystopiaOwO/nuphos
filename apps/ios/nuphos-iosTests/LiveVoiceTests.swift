@@ -1,9 +1,151 @@
 import AVFoundation
+#if os(iOS)
+import UIKit
+#endif
 import Foundation
 import Testing
 @testable import nuphos_ios
 
+@Suite(.serialized)
 struct LiveVoiceTests {
+    #if os(iOS) && DEBUG && !targetEnvironment(macCatalyst)
+    @MainActor private static func deviceCall() async throws
+        -> (LiveVoiceSession, MockVoiceAPI, MockAudio, MockConnection) {
+        let api = MockVoiceAPI()
+        api.startGrants = [
+            LiveVoiceGrant(callId: "test", token: "testing", websocketUrl: "wss://live.test/ws",
+                           model: "models/gemini-live", expiresAt: "2099-01-01T00:05:00.000Z", remainingSeconds: 600)
+        ]
+        let transport = MockTransport()
+        let audio = MockAudio()
+        let session = LiveVoiceSession(channelId: "chat", botName: "Voice", api: api,
+            link: MockChannelLink(botId: "b"), transport: transport, audioFactory: { _ in audio },
+            requestMicPermission: { true }, ownsDeviceAudio: true)
+        session.start(precheckedSubscribed: true)
+        for _ in 0..<100 where transport.connections.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let socket = try #require(transport.connections.first)
+        socket.triggerOpen()
+        socket.triggerMessage(#"{"setupComplete":{}}"#)
+        try #require(session.startedAt != nil)
+        return (session, api, audio, socket)
+    }
+
+    @MainActor static func connectedCarSession() async throws -> LiveVoiceSession {
+        let (session, _, _, _) = try await deviceCall()
+        return session
+    }
+
+    @Test @MainActor func deviceAudioBelongsToOneCallAtATime() async throws {
+        let (first, _, audio, socket) = try await Self.deviceCall()
+        defer { first.end() }
+        let second = LiveVoiceSession(channelId: "second", botName: "Voice", api: MockVoiceAPI(),
+            link: MockChannelLink(botId: "b"), transport: MockTransport(), audioFactory: { _ in MockAudio() },
+            requestMicPermission: { Issue.record("A refused call must not request recording"); return false },
+            ownsDeviceAudio: true)
+        second.start(precheckedSubscribed: true)
+        #expect(second.phase == .ended(.failed(String(localized: "A voice call is already in progress."))))
+        #expect(LiveVoiceSession.currentCall === first)
+        #expect(first.isActive && !audio.stopped && !socket.closed)
+        first.end()
+        #expect(LiveVoiceSession.currentCall == nil && audio.stopped && socket.closed)
+        let next = try await Self.connectedCarSession()
+        defer { next.end() }
+        #expect(next.isActive && LiveVoiceSession.currentCall === next)
+    }
+
+    @Test @MainActor func dictationCannotInterruptDeviceCall() async throws {
+        let (call, _, audio, socket) = try await Self.deviceCall()
+        defer { call.end() }
+        let input = VoiceInput()
+        input.start(token: "unused", teamId: "test")
+        #expect(input.dictation == nil && input.failure == String(localized: "A voice call is already in progress."))
+        let take = VoiceDictation()
+        do {
+            try await take.start()
+            Issue.record("Dictation started during a device call")
+        } catch VoiceDictation.Failure.callActive {}
+        take.cancel()
+        #expect(!VoiceDictation.isRecording)
+        #expect(LiveVoiceSession.currentCall === call && !audio.stopped && !socket.closed)
+    }
+
+    @Test @MainActor func readAloudCannotInterruptDeviceCall() async throws {
+        let (call, _, audio, socket) = try await Self.deviceCall()
+        defer { call.end() }
+        let reader = ReadAloud.shared
+        let text = String(localized: "A voice call is already in progress.")
+        defer { reader.clearNotice(text, in: "blocked") }
+        reader.read("Hello", messageId: "msg", sessionId: "blocked")
+        #expect(reader.notice(in: "blocked") == text)
+        #expect(reader.state == .idle && reader.messageId == nil)
+        reader.stop()
+        #expect(LiveVoiceSession.currentCall === call && !audio.stopped && !socket.closed)
+    }
+
+    @Test @MainActor func carAudioRequiresBothDirections() {
+        #expect(LiveVoiceAudioEngine.hasCarRoute(inputs: [.carAudio], outputs: [.carAudio]))
+        #expect(!LiveVoiceAudioEngine.hasCarRoute(inputs: [.builtInMic], outputs: [.carAudio]))
+        #expect(!LiveVoiceAudioEngine.hasCarRoute(inputs: [.carAudio], outputs: [.builtInSpeaker]))
+        #expect(!LiveVoiceAudioEngine.hasCarRoute(inputs: [], outputs: []))
+    }
+
+    @Test(arguments: [false, true]) @MainActor func carPlayKeepsAudioUntilDisconnect(revoked: Bool) async throws {
+        let (session, api, audio, socket) = try await Self.deviceCall()
+        defer { session.end() }
+        var flow = CarVoiceFlow()
+        let connection = UUID()
+        let scope = CarVoiceFlow.Scope(user: "u", team: "t", generation: 1, connection: connection)
+        let target = CarVoiceFlow.Target(bot: "b", name: "Voice", avatar: nil, background: nil, pinned: true)
+        _ = flow.begin(scope: scope, target: target, choices: [target])
+        let suite = "car-history-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let history = CarVoiceHistory(defaults: defaults)
+        let car = CarVoiceConnection(connectedCall: session, activeFlow: flow, history: history)
+        car.finish(.phoneBackground)
+        #expect(car.call === session && audio.started && !audio.stopped)
+        car.call?.toggleMute()
+        car.finish(.carBackground)
+        #expect(session.isActive && !socket.closed && audio.isMuted)
+        car.disconnect(UUID())
+        #expect(car.call === session)
+        car.call?.toggleMute()
+        #expect(!audio.isMuted)
+        if revoked { car.consentRequired() }
+        else { car.disconnect(connection) }
+        #expect(audio.stopped && car.call == nil)
+        car.disconnect(connection)
+        #expect(audio.stopped && socket.closed && !session.isActive)
+        #expect(car.call == nil && car.flow.current == nil)
+        for _ in 0..<100 where api.endCalls.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(api.endCalls.count == 1)
+        if revoked { return }
+        #expect(history.rows(scope, targets: [target]).count == 1)
+        #expect(history.rows(scope, targets: [target]).first?.connectedAt == session.startedAt)
+    }
+
+    @Test @MainActor func carPlayAudioDoesNotPreventScreenLock() async throws {
+        let previous = UIApplication.shared.isIdleTimerDisabled
+        defer { UIApplication.shared.isIdleTimerDisabled = previous }
+        UIApplication.shared.isIdleTimerDisabled = false
+        let preference = AVAudioSession.sharedInstance().prefersInterruptionOnRouteDisconnect
+        let audio = LiveVoiceAudioEngine(engine: try manualRenderingEngine(), fromCar: true)
+        try audio.start(onAudio: { _ in }, onPlaybackChange: { _ in }, onInterrupted: {})
+        defer { audio.stop() }
+        #expect(UIApplication.shared.isIdleTimerDisabled == false)
+        #expect(AVAudioSession.sharedInstance().category == .playAndRecord)
+        #expect(AVAudioSession.sharedInstance().mode == .default)
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]
+        if CarVoiceBootstrap.enabled { #expect(modes?.contains("audio") == true) }
+        #expect(AVAudioSession.sharedInstance().prefersInterruptionOnRouteDisconnect)
+        audio.stop()
+        #expect(AVAudioSession.sharedInstance().prefersInterruptionOnRouteDisconnect == preference)
+    }
+
+
+
+    #endif
+
     // MARK: - Protocol framing & parsing
 
     @Test func socketURLAppendsEncodedToken() {
@@ -131,7 +273,7 @@ struct LiveVoiceTests {
 
     // MARK: - Channel ask_nuphos bridge
 
-    @Test func bridgePostsWaitsForTurnEndAndSpeaksLastReply() async {
+    @Test func bridgePostsWaitsForTurnEndAndSpeaksLastReply() async throws {
         let link = MockChannelLink(botId: "bot-1")
         link.working = true
         var responses: [LiveVoiceFunctionResponse] = []
@@ -145,7 +287,7 @@ struct LiveVoiceTests {
         )
 
         bridge.ask([LiveVoiceFunctionCall(id: "c1", name: "ask_nuphos", args: ["request": .string("Check status")])])
-        try? await Task.sleep(for: .milliseconds(30))
+        await link.waitForFirstCheck()
 
         #expect(link.posted.count == 1 && link.posted[0].0 == "msg-1" && link.posted[0].1 == "Check status")
         // Interim post while Bot is still working must not settle the call early.
@@ -164,7 +306,7 @@ struct LiveVoiceTests {
         link.working = false
         await bridge.check()
 
-        #expect(responses.count == 1)
+        try #require(responses.count == 1)
         #expect(responses[0].id == "c1")
         #expect(responses[0].scheduling == "WHEN_IDLE")
         #expect(responses[0].willContinue == nil)
@@ -174,7 +316,7 @@ struct LiveVoiceTests {
         bridge.close()
     }
 
-    @Test func bridgeReportsNewOpenQuestionsWithoutSettling() async {
+    @Test func bridgeReportsNewOpenQuestionsWithoutSettling() async throws {
         let link = MockChannelLink(botId: "bot-1")
         link.openQuestions = [LiveVoiceOpenQuestion(id: "old-q", question: "Old question")]
         var responses: [LiveVoiceFunctionResponse] = []
@@ -186,20 +328,20 @@ struct LiveVoiceTests {
         )
 
         bridge.ask([LiveVoiceFunctionCall(id: "c1", name: "ask_nuphos", args: ["request": .string("Deploy staging")])])
-        try? await Task.sleep(for: .milliseconds(30))
+        await link.waitForFirstCheck()
         #expect(responses.isEmpty)
 
         link.openQuestions.append(LiveVoiceOpenQuestion(id: "new-q", question: "Deploy now?", options: ["Yes", "No"]))
         await bridge.check()
 
-        #expect(responses.count == 1)
+        try #require(responses.count == 1)
         #expect(responses[0].willContinue == true)
         #expect(responses[0].response["needs_input"]?.stringValue == "Deploy now?")
         #expect(responses[0].response["options"]?.arrayValue?.compactMap(\.stringValue) == ["Yes", "No"])
         bridge.close()
     }
 
-    @Test func bridgeFailsCleanlyWhenBotGoesOfflineAndRejectsUnknownCalls() async {
+    @Test func bridgeFailsCleanlyWhenBotGoesOfflineAndRejectsUnknownCalls() async throws {
         let link = MockChannelLink(botId: "bot-1")
         var responses: [LiveVoiceFunctionResponse] = []
         let bridge = ChannelAskNuphosBridge(
@@ -214,14 +356,58 @@ struct LiveVoiceTests {
         #expect(responses[0].response["error"]?.stringValue == "Unknown request.")
 
         bridge.ask([LiveVoiceFunctionCall(id: "c2", name: "ask_nuphos", args: ["request": .string("Ping")])])
-        try? await Task.sleep(for: .milliseconds(30))
+        await link.waitForFirstCheck()
         link.offline = true
         await bridge.check()
 
-        #expect(responses.count == 2)
+        try #require(responses.count == 2)
         #expect(responses[1].id == "c2")
         #expect(responses[1].response["error"]?.stringValue?.contains("offline") == true)
         bridge.close()
+    }
+
+    // MARK: - Native audio engine
+
+    // iOS stops the engine and posts this when voice processing or a headset changes
+    // the hardware format, which happens right after a call starts (#8842).
+    @Test @MainActor func audioEngineRestartsAfterAConfigurationChange() async throws {
+        let engine = try manualRenderingEngine()
+        let audio = LiveVoiceAudioEngine(engine: engine)
+        var interruptions = 0
+        try audio.start(onAudio: { _ in }, onPlaybackChange: { _ in }, onInterrupted: { interruptions += 1 })
+        defer { audio.stop() }
+
+        engine.stop()
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+        try await Task.sleep(for: .milliseconds(100))
+
+        #expect(interruptions == 0)
+        #expect(engine.isRunning)
+    }
+
+    @Test @MainActor func audioEngineStillReportsARealInterruption() async throws {
+        let audio = LiveVoiceAudioEngine(engine: try manualRenderingEngine())
+        var interruptions = 0
+        try audio.start(onAudio: { _ in }, onPlaybackChange: { _ in }, onInterrupted: { interruptions += 1 })
+        defer { audio.stop() }
+
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]
+        )
+        try await Task.sleep(for: .milliseconds(100))
+
+        #expect(interruptions == 1)
+    }
+
+    // 44.1 kHz matches the simulator input format; the engine does not start at 48 kHz.
+    @MainActor private func manualRenderingEngine() throws -> AVAudioEngine {
+        let engine = AVAudioEngine()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
+        #expect(engine.inputNode.setManualRenderingInputPCMFormat(format) { _ in nil })
+        return engine
     }
 
     // MARK: - Session lifecycle
@@ -530,6 +716,7 @@ private final class MockChannelLink: LiveVoiceChannelLink {
     var openQuestions: [LiveVoiceOpenQuestion] = []
     var working = false
     var offline = false
+    var checks = 0
 
     init(botId: String) { self.botId = botId }
 
@@ -541,7 +728,16 @@ private final class MockChannelLink: LiveVoiceChannelLink {
     func readPosts() async throws -> [ChannelPost] { posts }
     func readOpenQuestions() async throws -> [LiveVoiceOpenQuestion] { openQuestions }
     func isBotWorking() async -> Bool { working }
-    func isBotOffline() async -> Bool { offline }
+    func isBotOffline() async -> Bool {
+        checks += 1
+        return offline
+    }
+
+    /// Returns once the bridge's own check after posting is over, as this is the last thing it asks.
+    /// A check asked for during that one is only queued, so its result would not be there yet.
+    func waitForFirstCheck() async {
+        for _ in 0..<1000 where checks == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+    }
 }
 
 private final class MockVoiceAPI: LiveVoiceAPIClient {

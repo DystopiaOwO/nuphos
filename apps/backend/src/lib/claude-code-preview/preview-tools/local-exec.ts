@@ -12,11 +12,11 @@ import { createLocalTerminalTool } from '@/lib/agent/tools-skilled/local-termina
 import { createLocalExecTool } from '@/lib/agent/tools-skilled/local-tools'
 import { createLocalUploadTool } from '@/lib/agent/tools-skilled/local-upload'
 import { createVaultTools } from '@/lib/agent/tools-skilled/local-vault'
+import { teamCapabilities } from '@/lib/team-encryption'
 import { getAgentCredentialOptions } from '@/routes/agent/credential-options'
 import { getAgentCredentialAccess } from '@/routes/agent-sessions/shared'
 
 import { toolModuleFromAiSdkTools } from './ai-sdk-adapter'
-import { approvedFirst } from './local-cua-approval'
 
 import type { PreviewToolContext, PreviewToolModule } from '../preview-tool-context'
 import type { ShellPurpose } from '@/lib/agent/devices/manage-access'
@@ -115,9 +115,10 @@ export async function resolveLocalExecDevices(
 
 export async function localExecToolModule(ctx: PreviewToolContext): Promise<PreviewToolModule> {
   // A terminal may open where commands may not: on a Box its owner lets users open one on.
-  const [shell, terminal] = await Promise.all([
+  const [shell, terminal, { plaintextTurns }] = await Promise.all([
     resolveLocalExecDevices(ctx),
     resolveLocalExecDevices(ctx, 'terminal'),
+    teamCapabilities(ctx.teamId),
   ])
   const devices = shell.available
   const terminals = terminal.available
@@ -129,9 +130,12 @@ export async function localExecToolModule(ctx: PreviewToolContext): Promise<Prev
     origin: ctx.turnOrigin ?? 'user',
   }
 
-  const module = toolModuleFromAiSdkTools({
-    local_upload: createLocalUploadTool(devices, turn),
-    local_download: createLocalDownloadTool(devices, turn),
+  return toolModuleFromAiSdkTools({
+    // Nothing seals a file yet, so an end-to-end encrypted team's agents move none.
+    ...(plaintextTurns && {
+      local_upload: createLocalUploadTool(devices, turn),
+      local_download: createLocalDownloadTool(devices, turn),
+    }),
     local_terminal: createLocalTerminalTool(terminals, {
       ...turn,
       unavailable: terminal.unavailable,
@@ -148,13 +152,4 @@ export async function localExecToolModule(ctx: PreviewToolContext): Promise<Prev
     }),
     ...createVaultTools(devices, turn),
   })
-
-  // What these run or read on a computer is approved first wherever the runtime does not ask.
-  return approvedFirst(module, [
-    'local_upload',
-    'local_download',
-    'local_terminal',
-    'local_exec',
-    'vault_get',
-  ])
 }

@@ -13,6 +13,7 @@ import type { Message } from './model.ts'
 const PROVIDER_MANAGEMENT_URL =
   /https?:\/\/(?:www\.)?openrouter\.ai\/(?:workspaces|keys|settings\/keys)\/[^\s"'<>()`*\]]+/giu
 const TRAILING_PUNCTUATION = new Set(['.', ',', ';', ':'])
+const NUPHOS_TOOLS_START_LINE = /^the nuphos tools could not start:/mu
 
 function sanitizeUpstreamErrorText(text: string): string {
   return text.replace(PROVIDER_MANAGEMENT_URL, (url) => {
@@ -47,7 +48,11 @@ export function normalizeAgentError(message: unknown): string {
   // stream's reconnect budget exhausting) surfaces as "fetch failed". Show a
   // calm, recoverable message rather than the raw fetch error — the backend
   // usually kept running, so a retry (or reopening the chat) recovers.
-  if (isNetworkError(base)) {
+  // Do not rewrite the runtime's own MCP-bridge startup failure (live SSE from
+  // formatAgentSseError or saved turn-interrupted line): it names a proxy,
+  // firewall or TLS error (ENOTFOUND, ECONNREFUSED, …) rather than a lost
+  // connection to the agent.
+  if (!NUPHOS_TOOLS_START_LINE.test(normalized) && isNetworkError(base)) {
     return 'Lost connection to the agent. Your work is safe — try again.'
   }
   const mentionsSandbox = normalized.includes('sandbox')
@@ -89,22 +94,22 @@ export const PRESETS = [
   {
     icon: FileSearch,
     title: t('Investigate a CrashLoopBackOff'),
-    prompt: 'Why is my pod stuck in CrashLoopBackOff and how do I fix it?',
+    prompt: t('Why is my pod stuck in CrashLoopBackOff and how do I fix it?'),
   },
   {
     icon: Terminal,
     title: t('Tail logs across pods'),
-    prompt: 'Show me logs across all pods of a deployment, filter by level=error.',
+    prompt: t('Show me logs across all pods of a deployment, filter by level=error.'),
   },
   {
     icon: Bug,
     title: t('Diagnose a flaky service'),
-    prompt: 'A service is intermittently 502-ing. Walk me through diagnosing it.',
+    prompt: t('A service is intermittently 502-ing. Walk me through diagnosing it.'),
   },
   {
     icon: Shield,
     title: t('Review security posture'),
-    prompt: 'Audit the security groups and NACLs in my AWS account for risks.',
+    prompt: t('Audit the security groups and NACLs in my AWS account for risks.'),
   },
 ]
 

@@ -1,8 +1,6 @@
 package ai.nuphos.android.session
 
-import ai.nuphos.android.R
 import ai.nuphos.android.model.AgentConversation
-import ai.nuphos.android.model.Words
 import java.time.Instant
 
 /** A bounded, iterative forest over the authorized, loaded page only. No detail fetches. */
@@ -16,8 +14,6 @@ object ConversationNesting {
         val folded: Boolean,
         val hidden: List<AgentConversation> = emptyList(),
         val trail: List<Boolean> = emptyList(),
-        /** The first family that asks nothing of the viewer, after those that do. */
-        val divider: Boolean = false,
     )
     data class Result(val rows: List<Row>)
 
@@ -29,7 +25,7 @@ object ConversationNesting {
     /**
      * With [attention], the top-level rows are ordered as Desktop's Tasks: a family with an
      * open question first, then by the newest activity anywhere in it, and the families that
-     * need the viewer before a divider and the rest.
+     * need the viewer before the rest.
      */
     fun nest(
         conversations: List<AgentConversation>,
@@ -101,14 +97,12 @@ object ConversationNesting {
         val hiddenChildren = mutableMapOf<String, MutableList<AgentConversation>>()
         val trails = mutableMapOf<String, List<Boolean>>()
         val visible = mutableListOf<Row>()
-        var divider: String? = null
         if (byFamily) {
             val rank = { row: AgentConversation -> familyRanks[row.sessionId] ?: familyRank(row) }
             val sorted = finalChildren[null].orEmpty().sortedWith(
                 compareByDescending<AgentConversation> { rank(it).waiting }.thenByDescending { rank(it).activity },
             )
             val (asking, rest) = sorted.partition { rank(it).asks }
-            if (asking.isNotEmpty()) divider = rest.firstOrNull()?.sessionId
             val roots = asking + rest
             order.clear()
             roots.asReversed().forEach(stack::addLast)
@@ -129,7 +123,7 @@ object ConversationNesting {
                 hiddenChildren.getOrPut(foldedRoot) { mutableListOf() }.add(row)
                 continue
             }
-            visible += Row(row, sections.getValue(id), depths.getValue(id), counts[id] ?: 0, id in folded, trail = trails[id].orEmpty(), divider = id == divider)
+            visible += Row(row, sections.getValue(id), depths.getValue(id), counts[id] ?: 0, id in folded, trail = trails[id].orEmpty())
         }
         val displayed = if (groupSections) Section.entries.flatMap { section -> visible.filter { it.section == section } } else visible
         return Result(displayed.map { it.copy(hidden = hiddenChildren[it.conversation.sessionId].orEmpty()) })
@@ -156,21 +150,15 @@ object ConversationNesting {
     fun projectName(path: String): String = path.split('/', '\\').lastOrNull { it.isNotEmpty() } ?: path
 
     /** Only visible folded roots retain hidden rows, so total retained descendants stays O(n). */
-    fun status(row: Row, label: (AgentConversation) -> String?): String? {
-        // Labels are in the app's language, so they rank by the same words, not English.
-        val waiting = Words(R.string.agent_needs_your_input)
-        val running = Words(R.string.convtext_status_running)
-        val paused = Words(R.string.convtext_status_paused)
-        val background = Words(R.string.convtext_status_background_tools)
-        return (sequenceOf(row.conversation) + row.hidden.asSequence())
+    fun status(row: Row, label: (AgentConversation) -> HistoryStatus.Indicator?): HistoryStatus.Indicator? =
+        (sequenceOf(row.conversation) + row.hidden.asSequence())
             .mapNotNull {
                 when {
-                    it.isWaiting -> waiting
-                    else -> label(it) ?: if (HistoryStatus.unread(it)) "Unread" else null
+                    it.isWaiting -> HistoryStatus.Indicator.Waiting
+                    else -> label(it) ?: if (HistoryStatus.unread(it)) HistoryStatus.Indicator.Unread else null
                 }
             }
-            .maxByOrNull { when (it) { waiting -> 5; running -> 4; paused -> 3; background -> 2; else -> 1 } }
-    }
+            .maxByOrNull { it.urgency }
 
     /**
      * The Bot each loaded thread works for, matching iOS `ConversationNesting.botOwners`:

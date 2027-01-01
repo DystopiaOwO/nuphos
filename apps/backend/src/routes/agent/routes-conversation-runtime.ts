@@ -16,9 +16,13 @@ import {
   putConversationSecret,
   steerConversationRuntime,
 } from '@/lib/claude-code-preview/session-execution-state'
-import { steeringMessageId, steeringReceipt } from '@/lib/claude-code-preview/steering-receipt'
+import { steeringMessageId } from '@/lib/claude-code-preview/steering-receipt'
 import { AppError } from '@/lib/errors'
+import { isAgentCredential } from '@/lib/identity/cli-token-access'
+import { isEnvelope } from '@/lib/identity/encryption'
 import { logEvent } from '@/lib/observability'
+import { redisEnabled } from '@/lib/redis'
+import { teamCapabilities } from '@/lib/team-encryption'
 
 import { agent } from './router'
 import { ownQueued } from './routes-conversation-queue'
@@ -68,6 +72,12 @@ agent.post('/conversations/:sessionId/steer', async (c) => {
   const queuedId = typeof body.queuedId === 'string' ? body.queuedId : ''
 
   if (!text && !groupId) throw new AppError(400, 'invalid_request', 'text or groupId is required')
+  if (text && !isEnvelope(text) && !(await teamCapabilities(conversation.teamId)).plaintextTurns)
+    throw new AppError(
+      409,
+      'team_end_to_end_encrypted',
+      'This team is end-to-end encrypted, so it takes message text only when sealed. Update Nuphos, then try again.',
+    )
   const runtime = await conversationExecutionState(conversation)
   const refused = (reason: string, extra: Record<string, unknown> = {}) =>
     logEvent('info', 'agent.steer.refused', {
@@ -91,20 +101,25 @@ agent.post('/conversations/:sessionId/steer', async (c) => {
   }
   // Only the turn's actor steers it; anyone else's message waits its turn. Agent,
   // resource and trigger turns act as the session owner, so the owner can steer them.
+  // With no run on record to name the actor, nobody does. Without Redis none ever is.
   const active = await getActiveAgentRunForSession(conversation.userId, sessionId)
 
-  if (active?.actorUserId && active.actorUserId !== userId) {
-    refused('another_actor')
+  if (active ? active.actorUserId !== userId : redisEnabled()) {
+    refused(active ? 'another_actor' : 'no_active_run')
     throw new AppError(
       409,
       'runtime_steering_unavailable',
-      'Someone else started the running turn; send your message to run after it',
+      'Only the person who started the running turn can steer it; send your message to run after it',
     )
   }
   const messageId = steeringMessageId(groupId)
   // A waiting message stays queued until the runtime accepts the steer, so a
   // refused steer has nothing to put back.
   const claimed = queuedId ? await ownQueued(conversation, userId, queuedId) : null
+
+  // A waiting answer to a card stays its person's: steering replaces its text.
+  if (isAgentCredential(c.get('cliToken')) && claimed?.chat?.decisionReplyTo)
+    throw new AppError(403, 'forbidden', 'Only its person steers their answer to a question')
   const sent = await steerConversationRuntime(
     conversation,
     {
@@ -142,8 +157,8 @@ agent.post('/conversations/:sessionId/steer', async (c) => {
   return c.json({
     ok: true,
     messageId,
-    text: sent,
-    upload: steeringReceipt(messageId, sent).upload,
+    text: sent.text,
+    upload: sent.upload,
   })
 })
 

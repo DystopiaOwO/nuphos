@@ -21,6 +21,8 @@ function app(overrides: Partial<DeviceAgentRouteDeps> = {}) {
   const calls: unknown[] = []
   const deps: DeviceAgentRouteDeps = {
     requireAccess: async () => device,
+    requireOwner: async () => device,
+    verifyRecently: () => Promise.resolve(),
     isMember: async (_userId, teamId) => teamId === '69e989027ab63e8d6a0ffcb6',
     getPresence: async () => ({
       conn: 'c1',
@@ -43,6 +45,9 @@ function app(overrides: Partial<DeviceAgentRouteDeps> = {}) {
     useVaultToken: async (target, instanceId, token) => {
       calls.push({ target, instanceId, token })
     },
+    readCustomProvider: () => Promise.resolve(null),
+    setCustomProvider: () => Promise.resolve(),
+    checkCustomProvider: () => Promise.resolve({ host: 'gw.example.com', reached: false }),
     forgetAgent: async (userId, deviceId, agent) => {
       calls.push({ forgot: [userId, deviceId, agent] })
     },
@@ -50,6 +55,12 @@ function app(overrides: Partial<DeviceAgentRouteDeps> = {}) {
       calls.push({ renamed: [userId, deviceId, key, label] })
 
       return key === id || key === 'claude-code'
+    },
+    setCustomAgent: async (target, agent) => {
+      calls.push({ target, custom: agent })
+    },
+    nameCustomAgent: async (userId, deviceId, label) => {
+      calls.push({ named: [userId, deviceId, label] })
     },
     recordAddition: () => Promise.resolve(),
     forgetAddition: () => Promise.resolve(),
@@ -70,7 +81,7 @@ function app(overrides: Partial<DeviceAgentRouteDeps> = {}) {
   server.onError((error, c) =>
     c.json({ error: error.message }, 'status' in error ? (error.status as 400) : 500),
   )
-  server.route('/', createDeviceAgentRoutes(deps))
+  server.route('/', createDeviceAgentRoutes(deps).mount())
   const create = (body: unknown) =>
     server.request('/devices/box/agents', {
       method: 'POST',
@@ -438,6 +449,21 @@ test('an agent the host is too old to know is refused with the update it needs (
   expect((await host('nuphos-cli/0.37.3').create({ provider: 'minimax' })).status).toBe(409)
   expect((await host('nuphos-desktop/0.158.1').create({ provider: 'minimax' })).status).toBe(201)
   expect((await host('nuphos-cli/0.37.4').create({ provider: 'minimax' })).status).toBe(201)
+  // GitHub Copilot came after the releases below.
+  expect((await host('nuphos-desktop/0.178.0').create({ provider: 'copilot' })).status).toBe(409)
+  expect((await host('nuphos-cli/0.41.4').create({ provider: 'copilot' })).status).toBe(409)
+  expect((await host('nuphos-desktop/0.178.1').create({ provider: 'copilot' })).status).toBe(201)
+  expect((await host('nuphos-cli/0.41.5').create({ provider: 'copilot' })).status).toBe(201)
+  // Oh My Pi came after the releases below.
+  const omp = await host('nuphos-desktop/0.181.4').create({ provider: 'omp' })
+
+  expect(omp.status).toBe(409)
+  expect(await omp.json()).toEqual({
+    error: 'Nuphos on this computer is too old to add Oh My Pi. Update it there, then try again.',
+  })
+  expect((await host('nuphos-cli/0.41.13').create({ provider: 'omp' })).status).toBe(409)
+  expect((await host('nuphos-desktop/0.181.5').create({ provider: 'omp' })).status).toBe(201)
+  expect((await host('nuphos-cli/0.41.14').create({ provider: 'omp' })).status).toBe(201)
   // The custom agent is set on the computer by its owner, so no one can add it from here.
   expect((await host('nuphos-desktop/0.200.0').create({ provider: 'custom' })).status).toBe(400)
   // Antigravity's several accounts came after these: an older host refuses every create.

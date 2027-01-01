@@ -1,14 +1,29 @@
 // A session's one message queue, read in arrival order. Human sends and agent
 // messages wait in the same list; the turn that starts next takes its head.
 
+import { randomUUID } from 'node:crypto'
+
 import { config } from '@/config'
+import { logEvent } from '@/lib/observability'
 import { withRedis } from '@/lib/redis'
 
-import { TRANSCRIPT_SOURCES } from './pending-message-types'
-import { localQueues, pendingKey, QUEUED_SESSIONS_KEY, queuedSession } from './pending-messages'
+import { differentSend, TRANSCRIPT_SOURCES, wakeUpKey } from './pending-message-types'
+import {
+  listPendingUserMessages,
+  parsePending,
+  localQueues,
+  pendingKey,
+  QUEUED_SESSIONS_KEY,
+  queuedSession,
+  takePendingUserMessages,
+} from './pending-messages'
+import { REQUEUE_SCRIPT } from './pending-requeue-script'
+import { runsAlone } from './teammate-answerer'
 
 import type { PendingUserMessage } from './pending-message-types'
 import type { Redis } from 'ioredis'
+
+export { listPendingUserMessages, takePendingUserMessages }
 
 async function tryRedis<T>(op: (client: Redis) => Promise<T>): Promise<T | null> {
   try {
@@ -16,29 +31,6 @@ async function tryRedis<T>(op: (client: Redis) => Promise<T>): Promise<T | null>
   } catch {
     return null
   }
-}
-
-function parse(raw: unknown): PendingUserMessage | null {
-  if (typeof raw !== 'string') return null
-  try {
-    const parsed = JSON.parse(raw) as PendingUserMessage
-
-    return typeof parsed?.renderedText === 'string' ? parsed : null
-  } catch {
-    return null
-  }
-}
-
-/** Everything queued for a session, oldest first. */
-export async function listPendingUserMessages(
-  userId: string,
-  sessionId: string,
-): Promise<PendingUserMessage[]> {
-  const key = pendingKey(userId, sessionId)
-  const raw = await tryRedis((c) => c.lrange(key, 0, -1))
-  const stored = (Array.isArray(raw) ? raw : []).map(parse).filter((m) => m !== null)
-
-  return [...(localQueues.get(key) ?? []), ...stored]
 }
 
 /**
@@ -64,29 +56,30 @@ const isTranscriptMessage = (message: PendingUserMessage) =>
   (TRANSCRIPT_SOURCES as readonly string[]).includes(message.source)
 
 // An agent or a resource event speaks for no person: it never joins a person's turn.
-const AGENT_SOURCES: readonly string[] = ['agent.thread', 'agent.resource']
+const AGENT_SOURCES: ReadonlySet<string> = new Set(['agent.thread', 'agent.resource'])
 
 /**
  * The messages the next turn answers: every waiting transcript message up to the
- * first app send, whoever sent it, so a backlog is answered in one turn. An app
- * send always runs alone, as its sender's own chat turn. A channel message stays
- * where it is, and so does an older client's steering message from a teammate:
- * only that teammate's own turn may answer it.
+ * first app send or teammate's answer to a question, whoever sent it, so a backlog
+ * is answered in one turn. Each of those runs alone, as its sender's own turn. A
+ * channel message stays where it is, and so does an older client's steering
+ * message from a teammate: only that teammate's own turn may answer it.
  */
 export function queueHead(
   queue: readonly PendingUserMessage[],
   ownerUserId: string,
 ): PendingUserMessage[] {
+  const alone = (message: PendingUserMessage) => runsAlone(message, ownerUserId)
   const waiting = queue.filter(
     (message) =>
       isTranscriptMessage(message) &&
-      (message.chat !== undefined || (message.actorUserId ?? ownerUserId) === ownerUserId),
+      (alone(message) || (message.actorUserId ?? ownerUserId) === ownerUserId),
   )
-  const chat = waiting.findIndex((message) => message.chat)
+  const first = waiting.findIndex(alone)
 
-  if (chat === 0) return waiting.slice(0, 1)
+  if (first === 0) return waiting.slice(0, 1)
 
-  return chat === -1 ? waiting : waiting.slice(0, chat)
+  return first === -1 ? waiting : waiting.slice(0, first)
 }
 
 /** Whether a turn waits to start; a new message must queue behind it, not overtake it. */
@@ -102,51 +95,26 @@ export async function hasWaitingMessageFrom(
 ) {
   return (await listPendingUserMessages(userId, sessionId)).some(
     (message) =>
-      !AGENT_SOURCES.includes(message.source) && (message.actorUserId ?? userId) === actorUserId,
+      // An agent or an event speaks for no person, on whichever route it came.
+      !message.byAgent &&
+      (message.metadata?.sender.type ?? 'user') === 'user' &&
+      (message.actorUserId ?? userId) === actorUserId,
   )
-}
-
-/**
- * Remove exactly these messages. Each stored entry is removed by its own value,
- * so of two drains racing for one message only one gets it.
- */
-export async function takePendingUserMessages(
-  userId: string,
-  sessionId: string,
-  messages: readonly PendingUserMessage[],
-): Promise<PendingUserMessage[]> {
-  if (messages.length === 0) return []
-  const key = pendingKey(userId, sessionId)
-  const ids = new Set(messages.map((message) => message.id))
-  const taken = new Set<string>()
-  const local = localQueues.get(key) ?? []
-  const remaining = local.filter((message) => !ids.has(message.id))
-
-  for (const message of local) if (ids.has(message.id)) taken.add(message.id)
-  if (remaining.length > 0) localQueues.set(key, remaining)
-  else localQueues.delete(key)
-  const raw = await tryRedis((c) => c.lrange(key, 0, -1))
-
-  for (const value of Array.isArray(raw) ? raw : []) {
-    const id = parse(value)?.id
-
-    if (!id || !ids.has(id) || taken.has(id)) continue
-    if ((await tryRedis((c) => c.lrem(key, 1, value))) === 1) taken.add(id)
-  }
-
-  return messages.filter((message) => taken.has(message.id))
 }
 
 /**
  * Put messages a refused turn took back at the front, in their order. With
  * `waiting`, the first one never left the queue: it is replaced where it waits,
- * and not put back if it was taken back meanwhile.
+ * and not put back if it was taken back meanwhile. With `unlessWaiting`, what
+ * already waits (same id or resource event) stays as it is. Throws when the messages
+ * that left the queue cannot be confirmed back on it; the ones a removal reaches are
+ * then not left there.
  */
 export async function requeuePendingAtHead(
   userId: string,
   sessionId: string,
   messages: readonly PendingUserMessage[],
-  waiting = false,
+  { waiting = false, unlessWaiting = false } = {},
 ): Promise<void> {
   if (messages.length === 0) return
   const key = pendingKey(userId, sessionId)
@@ -155,41 +123,72 @@ export async function requeuePendingAtHead(
   if (!config.redis.enabled) {
     const queue = localQueues.get(key) ?? []
     const rest = queue.filter((message) => message.id !== waitingId)
-    const back = waitingId && rest.length === queue.length ? messages.slice(1) : messages
+    const taken = waitingId && rest.length === queue.length ? messages.slice(1) : messages
+    const back = unlessWaiting ? notWaiting(userId, sessionId, rest, taken) : taken
 
     if (back.length + rest.length > 0) localQueues.set(key, [...back, ...rest])
 
     return
   }
   const raws = messages.map((message) => JSON.stringify(message))
-
-  await tryRedis((c) =>
-    c.eval(
-      `
-        local first = 3
-        if ARGV[2] ~= '' then
-          first = 4
-          for _, raw in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
-            local ok, item = pcall(cjson.decode, raw)
-            if ok and type(item) == 'table' and item.id == ARGV[2] then
-              redis.call('LREM', KEYS[1], 1, raw)
-              first = 3
-              break
-            end
-          end
-        end
-        for i = #ARGV, first, -1 do redis.call('LPUSH', KEYS[1], ARGV[i]) end
-        if #ARGV >= first then redis.call('SADD', KEYS[2], ARGV[1]) end
-        return 1
-      `,
-      2,
-      key,
-      QUEUED_SESSIONS_KEY,
-      queuedSession(userId, sessionId),
-      waitingId,
-      ...raws,
-    ),
+  const args = [queuedSession(userId, sessionId), waitingId, unlessWaiting ? '1' : '', ...raws]
+  const once = `atlas:agentrun-requeued:${randomUUID()}`
+  // A slow reply is not a failed write.
+  const conflicts = await withRedis(
+    (c) => c.eval(REQUEUE_SCRIPT, 3, key, QUEUED_SESSIONS_KEY, once, ...args),
+    { untilAnswered: true },
   )
+
+  if (conflicts !== null) {
+    for (const id of Array.isArray(conflicts) ? (conflicts as string[]) : [])
+      logConflict(userId, sessionId, id)
+
+    return
+  }
+  const left = raws.slice(waiting ? 1 : 0)
+
+  // A waiting head never left.
+  if (left.length === 0) return
+  // No reply is not "not stored": the push may have landed. Redis runs the withdraw after it, so
+  // a message reported as lost does not run too.
+  await tryRedis((c) => Promise.all(left.map((raw) => c.lrem(key, 1, raw))))
+  throw notRequeued(userId, sessionId)
+}
+
+/** The log carries no content. */
+const logConflict = (userId: string, sessionId: string, messageId: string) => {
+  logEvent('warn', 'agent.pending_messages.requeue_conflict', {
+    user_id: userId,
+    session_id: sessionId,
+    message_id: messageId,
+  })
+}
+
+function notWaiting(
+  userId: string,
+  sessionId: string,
+  queue: readonly PendingUserMessage[],
+  messages: readonly PendingUserMessage[],
+) {
+  const events = new Set(queue.map(wakeUpKey).filter(Boolean))
+
+  return messages.filter((message) => {
+    const same = queue.find((parked) => parked.id === message.id)
+
+    if (same && differentSend(same, message)) logConflict(userId, sessionId, message.id)
+
+    return !same && !events.has(wakeUpKey(message))
+  })
+}
+
+/** A message a turn took could not go back: whoever took it must say it will not run. */
+function notRequeued(userId: string, sessionId: string): Error {
+  logEvent('error', 'agent.pending_messages.requeue_failed', {
+    user_id: userId,
+    session_id: sessionId,
+  })
+
+  return new Error('The message could not be kept in the queue. Send it again.')
 }
 
 /**
@@ -225,7 +224,7 @@ export async function takeTurnQueue(
   const queue = await listPendingUserMessages(userId, sessionId)
   const own = queue.filter(
     (message) =>
-      !AGENT_SOURCES.includes(message.source) &&
+      !AGENT_SOURCES.has(message.source) &&
       (message.actorUserId ?? userId) === actorUserId &&
       !message.chat &&
       (channelTurn || isTranscriptMessage(message)),
@@ -286,7 +285,7 @@ export async function scanQueuedSessions(
     }
     const queue = [
       ...(localQueues.get(key) ?? []),
-      ...(read ? raw : []).map(parse).filter((m) => m !== null),
+      ...(read ? raw : []).map(parsePending).filter((m) => m !== null),
     ]
 
     // A queue that could not be read is tried; start() reads it again.

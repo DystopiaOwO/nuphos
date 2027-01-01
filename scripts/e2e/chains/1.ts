@@ -9,6 +9,7 @@ import { botTriggerRowScenarios } from '../bot-trigger-row-scenarios.ts'
 import { chain } from '../chain.ts'
 import { connectorScenarios } from '../connector-scenarios.ts'
 import { connectorSharingFlow } from '../connector-sharing-scenarios.ts'
+import { forkSharedTaskScenarios } from '../fork-shared-task-scenarios.ts'
 import { instructionScenarios } from '../instruction-scenarios.ts'
 import { leaveChatScenarios } from '../leave-chat-scenarios.ts'
 import { leaveTaskScenarios } from '../leave-task-scenarios.ts'
@@ -21,6 +22,7 @@ import { memberInviteScenarios } from '../member-invite-scenarios.ts'
 import { mentionScenarios } from '../mention-scenarios.ts'
 import { newGroupChatScenarios } from '../new-group-chat-scenarios.ts'
 import { personalAccountScenarios } from '../personal-accounts-scenarios.ts'
+import { anotherAccountScenarios } from '../another-account-scenarios.ts'
 import { personalConnectScenarios } from '../personal-connect-scenarios.ts'
 import { personalCredentialScenarios } from '../personal-credential-scenarios.ts'
 import { until } from '../processes.ts'
@@ -35,6 +37,7 @@ import { teammateBotScenarios } from '../teammate-bot-scenarios.ts'
 import { triggerHistoryScenarios } from '../trigger-history-scenarios.ts'
 import { triggerScenarios } from '../trigger-scenarios.ts'
 import { turnScenarios } from '../turn-scenarios.ts'
+import { unstoredChatScenarios } from '../unstored-chat-scenarios.ts'
 import { newTask, send } from '../ui.ts'
 import { usageScenarios } from '../usage-scenarios.ts'
 import { voiceScenarios } from '../voice-scenarios.ts'
@@ -67,6 +70,7 @@ chain('1', [
   ...teammateBotScenarios,
   ...leaveTaskScenarios,
   ...archiveSharedTaskScenarios,
+  ...forkSharedTaskScenarios,
   ...archivePopoverScenarios,
   ...leaveChatScenarios,
   ...memberInviteScenarios,
@@ -80,10 +84,13 @@ chain('1', [
       await page.getByText('ACK E2E_DELIVERY:first').waitFor()
     },
   },
+  // A second app of its own, behind a proxy that holds its send, which it quits again.
+  ...unstoredChatScenarios,
   ...linkChipScenarios,
   ...voiceScenarios,
   ...personalCredentialScenarios,
   ...personalConnectScenarios,
+  ...anotherAccountScenarios,
   ...personalAccountScenarios,
   ...mentionScenarios,
   ...sessionResourceScenarios,

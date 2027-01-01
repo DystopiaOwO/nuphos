@@ -62,6 +62,8 @@ nuphos agents "Claude Code" --login   # sign a Cloud runtime in again
 
 Rent a computer from Nuphos or connect your own in Nuphos. Signing in
 opens the provider's page; paste the code it shows back into the terminal.
+An agent that asks questions first, such as OpenCode, asks them there too: pick
+from the list by number or name, and type a key without it being shown.
 
 Every TUI action is also a command that needs no terminal, for scripts and
 other agents. `--json` prints machine-readable output.
@@ -158,9 +160,11 @@ On Linux with systemd, `nuphos agent` does not stay in the foreground: it
 installs the user service `nuphos-agent` and starts it, so the runtime starts
 again after a crash or a reboot. With `--join` it returns once the machine has
 joined. The service runs `nuphos agent` with the `PATH` and `NUPHOS_*`
-variables of the shell that installed it, plus any
+variables of the shell that installed it, plus any proxy and CA variables
+(`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_USE_ENV_PROXY`,
+`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`) and
 [model-provider variables](#your-own-model-provider) set there (kept in
-`~/.config/nuphos/agent.env`);
+`~/.config/nuphos/agent.env`, readable only by you);
 run `nuphos agent` again to refresh them. A revoked computer or a refused token
 exits with status 78, which the service does not restart. `nuphos update`
 restarts the service on the new version. Its log is
@@ -203,6 +207,7 @@ environment of `nuphos agent`.
 | Claude Code | Google Vertex AI                 | `CLAUDE_CODE_USE_VERTEX=1`, `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`, `GOOGLE_APPLICATION_CREDENTIALS`                                                                                  |
 | Claude Code | Microsoft Foundry                | `CLAUDE_CODE_USE_FOUNDRY=1`, `ANTHROPIC_FOUNDRY_RESOURCE` or `ANTHROPIC_FOUNDRY_BASE_URL`, `ANTHROPIC_FOUNDRY_API_KEY`                                                                          |
 | Claude Code | Gateway or API key               | `ANTHROPIC_BASE_URL`, and `ANTHROPIC_AUTH_TOKEN` (sent as a bearer token) or `ANTHROPIC_API_KEY`                                                                                                |
+| Claude Code | Claude account token             | `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`; an API key or gateway token, set with it or in the agent's or the terminal's own settings, is used instead                                |
 | Codex       | Azure OpenAI, gateway or API key | `OPENAI_API_KEY`, and `OPENAI_BASE_URL` (for Azure OpenAI `https://<resource>.openai.azure.com/openai/v1`)                                                                                      |
 | Antigravity | Google Vertex AI                 | `AGY_ADC_AUTH=1`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `GOOGLE_APPLICATION_CREDENTIALS` (else gcloud's `application-default login` file); `GOOGLE_CLOUD_QUOTA_PROJECT`          |
 | Antigravity | Gemini API or gateway            | `GEMINI_API_KEY`, and `GOOGLE_GEMINI_BASE_URL` for a gateway serving the Gemini API                                                                                                             |
@@ -213,7 +218,8 @@ name an Azure OpenAI deployment after the model (`gpt-5.5`). Antigravity offers
 its own Gemini models, so a gateway must serve them under the same names. Every
 agent on the computer uses the provider, which counts as its sign-in: Nuphos lists the agent
 as signed in, shows no plan usage for it, and `nuphos agent` does not ask you to
-sign Claude Code in.
+sign Claude Code in. A Claude Code with its own Anthropic API key saved in Nuphos
+uses that key alone and gets none of these variables.
 On start `nuphos agent` prints which variables it passes, by name; no value is
 written to a log or to the runtime's own config. The values reach the agents'
 processes, so the commands an agent runs can read them, as they can read a
@@ -223,6 +229,10 @@ team who continues an agent moved onto it, and their Bots and Tasks. They can al
 read these variables (see [Working on a shared computer](../../docs/shared-computers.md)),
 so give the computer a dedicated key, scoped to what its agents need. The desktop app never reads these from your
 shell; it has **Custom provider** under each local runtime instead.
+
+**Custom provider** also sets one for a single Claude Code, Codex or OpenCode agent on this computer,
+from the desktop app on another. That agent then uses it instead of the variables above. `nuphos agent`
+keeps the keys in `provider-keys.json` in its data directory, which only its user can read.
 
 `exec` writes the reply to stdout and tool activity to stderr, ending with
 the agent id. New agents use the mode last picked in `/full-access`
@@ -316,7 +326,7 @@ keychain; the CLI script only signs, verifies, and submits the binary for notari
 Both macOS architectures are signed with identifier `ai.nuphos.cli`, Team ID
 `6T873K59LQ`, hardened runtime, and a secure timestamp before packaging and hashing.
 Signing or notarization failure blocks publication. Linux binaries remain unsigned.
-Only macOS builds require the environment's release approval; Linux builds do not.
+Only macOS builds use this environment; Linux builds do not.
 
 The stable designated requirement lets Keychain recognize signed CLI updates.
 An upgrade from an older unsigned CLI can still require a one-time authorization.
@@ -338,7 +348,9 @@ notarization ticket; macOS retrieves the ticket online.
 ### Automatic memory protection
 
 Every computer running local runtimes monitors host memory every five seconds by default
-(toggleable in **Computer settings** under **Protect against low memory**):
+(toggleable in **Computer settings** under **Protect against low memory**). In the Nuphos
+runtime image, a container that joins with a token starts with it off, because it measures the
+whole machine's memory, not the container's limit:
 
 - **Above 80% host memory**: suspends idle, resumable runtime workers (idle at least 60 seconds)
   across all providers until memory drops or no measurable memory is freed. Active turns,

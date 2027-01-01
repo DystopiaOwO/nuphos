@@ -38,12 +38,15 @@ class ConversationTriggersFixtureDeviceTest {
     private val fixtureToken = "synthetic-no-credentials"
     @Volatile private var weeklyEnabled = false
     @Volatile private var none = false
+    @Volatile private var viewer = false
     @Suppress("UNCHECKED_CAST") private fun accessState() = AiAccess::class.java.getDeclaredField("state").also { it.isAccessible = true }.get(AiAccess) as MutableState<Any?>
 
+    private val pauseReason = "Paused after 3 runs in a row failed. This agent’s sign-in is no longer valid. Sign the agent in again. Then turn the Trigger back on."
+
     private fun triggers() = if (none) "[]" else """[
-        {"id": "digest", "name": "Morning PR digest", "enabled": true, "triggerType": "cron", "cronExpression": "0 9 * * 1-5", "scheduleDescription": "Weekdays at 09:00 UTC", "nextRunAt": "2027-01-04T09:00:00.000Z", "canManage": true, "messageTemplate": "Summarize the pull requests merged since yesterday and post the list here."},
+        {"id": "digest", "name": "Morning PR digest", "enabled": true, "triggerType": "cron", "cronExpression": "0 9 * * 1-5", "scheduleDescription": "Weekdays at 09:00 UTC", "nextRunAt": "2027-01-04T09:00:00.000Z", "canManage": ${!viewer}, "messageTemplate": "Summarize the pull requests merged since yesterday and post the list here."},
         {"id": "watch", "name": "Production alerts", "enabled": true, "triggerType": "webhook", "scheduleDescription": "When a webhook arrives", "canManage": true},
-        {"id": "weekly", "name": "Weekly dependency review", "enabled": $weeklyEnabled, "triggerType": "cron", "cronExpression": "0 10 * * 1", "scheduleDescription": "Mondays at 10:00 UTC", "canManage": true},
+        {"id": "weekly", "name": "Weekly dependency review", "enabled": $weeklyEnabled, "triggerType": "cron", "cronExpression": "0 10 * * 1", "scheduleDescription": "Mondays at 10:00 UTC", "canManage": true, "executionAuthorizationError": "$pauseReason"},
         {"id": "inbox", "name": "Invoice inbox", "enabled": true, "triggerType": "composio", "scheduleDescription": "When a new email arrives", "canManage": true, "messageTemplate": "File each new invoice email in the finance tracker."}
     ]"""
 
@@ -89,7 +92,7 @@ class ConversationTriggersFixtureDeviceTest {
         val field = target.javaClass.getDeclaredField(name + "\$delegate").also { it.isAccessible = true }
         (field.get(target) as MutableState<Any?>).value = value
     }
-    private fun render() {
+    private fun render(dark: Boolean = false) {
         // Drafts are saved per conversation, so one test's text would otherwise reach the next.
         val shares = (compose.activity.application as NuphosApplication).incomingShares
         kotlinx.coroutines.runBlocking {
@@ -116,7 +119,7 @@ class ConversationTriggersFixtureDeviceTest {
             auth.composerDrafts.onIdentity("triggers-fixture")
             auth.composerDrafts.clear()
             compose.activity.setContent {
-                NuphosTheme {
+                NuphosTheme(darkTheme = dark) {
                     CompositionLocalProvider(LocalAgentStore provides store, LocalAuthSession provides auth) {
                         ConversationScreen("fixture", false, {}, rememberNavController())
                     }
@@ -126,8 +129,12 @@ class ConversationTriggersFixtureDeviceTest {
         compose.waitUntil(10_000) { shares.isBound("triggers-fixture") }
         compose.onNodeWithContentDescription("Ask Nuphos anything").assertIsEnabled()
     }
+    /** The title opens the Task summary; its Triggers row opens the list, as on iOS. */
     private fun openTriggers(row: String = "trigger-row-digest") {
+        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("conversation-trigger-entry") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("conversation-trigger-entry").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("summary-trigger-digest").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("summary-trigger-digest").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag(row).fetchSemanticsNodes().isNotEmpty() }
         compose.waitForIdle() // The rows exist while the sheet is still animating in.
     }
@@ -146,6 +153,30 @@ class ConversationTriggersFixtureDeviceTest {
         compose.onNodeWithTag("trigger-row-digest").assertIsDisplayed()
     }
 
+    @Test fun aPausedTriggerSaysWhy() = pausedTriggerSaysWhy(dark = false)
+
+    @Test fun aPausedTriggerSaysWhyInDark() = pausedTriggerSaysWhy(dark = true)
+
+    private fun pausedTriggerSaysWhy(dark: Boolean) {
+        render(dark)
+        openTriggers("trigger-row-weekly")
+        compose.onNodeWithText(pauseReason, substring = true).performScrollTo().assertIsDisplayed()
+        shoot("trigger-paused-row-${if (dark) "dark" else "light"}")
+        compose.onNodeWithTag("trigger-row-weekly").performClick()
+        compose.onNodeWithTag("trigger-title").assertTextEquals("Weekly dependency review")
+        compose.onNodeWithText(pauseReason, substring = true).performScrollTo().assertIsDisplayed()
+        shoot("trigger-paused-details-${if (dark) "dark" else "light"}")
+    }
+
+    /** The additional test output is what CI uploads with the report. */
+    private fun shoot(name: String) {
+        compose.waitForIdle()
+        val shot = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        val dir = androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("additionalTestOutputDir") ?: return
+        java.io.File(dir).mkdirs()
+        java.io.File(dir, "$name.png").outputStream().use { shot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
     @Test fun rowOpensDetailsAndEditStartsAMessage() {
         render()
         compose.onNodeWithContentDescription("Ask Nuphos anything").performTextInput("Keep it short.")
@@ -154,7 +185,7 @@ class ConversationTriggersFixtureDeviceTest {
         compose.onNodeWithTag("trigger-title").assertTextEquals("Morning PR digest")
         compose.onNodeWithTag("trigger-instruction").assertIsDisplayed()
             .assertTextEquals("Summarize the pull requests merged since yesterday and post the list here.")
-        compose.onNodeWithText("Weekdays at 09:00 UTC").assertIsDisplayed()
+        compose.onAllNodesWithText("Weekdays at 09:00 UTC").onLast().assertIsDisplayed()
         // The switches stay on the list; the details show one Trigger.
         compose.onNodeWithContentDescription("Enable Morning PR digest").assertDoesNotExist()
 
@@ -183,7 +214,7 @@ class ConversationTriggersFixtureDeviceTest {
         openTriggers("trigger-row-watch")
         compose.onNodeWithTag("trigger-row-watch").performClick()
         compose.onNodeWithTag("trigger-title").assertTextEquals("Production alerts")
-        compose.onNodeWithText("When a webhook arrives").assertIsDisplayed()
+        compose.onAllNodesWithText("When a webhook arrives").onLast().assertIsDisplayed()
         compose.onNodeWithText("Waiting for webhook").assertIsDisplayed()
         compose.onNodeWithTag("trigger-instruction").assertDoesNotExist()
         compose.onNodeWithTag("trigger-edit").assertIsDisplayed()
@@ -197,18 +228,31 @@ class ConversationTriggersFixtureDeviceTest {
         compose.onNodeWithTag("trigger-row-digest").performTouchInput { swipeUp() }
         compose.waitForIdle()
         compose.onNodeWithTag("trigger-row-inbox").performScrollTo()
-        compose.onNodeWithText("When a new email arrives").assertIsDisplayed()
+        compose.onAllNodesWithText("When a new email arrives").onLast().assertIsDisplayed()
         compose.onNodeWithText("No upcoming runs").assertDoesNotExist()
 
         compose.onNodeWithTag("trigger-row-inbox").performClick()
         compose.onNodeWithTag("trigger-title").assertTextEquals("Invoice inbox")
-        compose.onNodeWithText("When a new email arrives").assertIsDisplayed()
+        compose.onAllNodesWithText("When a new email arrives").onLast().assertIsDisplayed()
         compose.onNodeWithText("No upcoming runs").assertDoesNotExist()
     }
 
-    @Test fun emptySheetAsksHere() {
+    @Test fun viewerReadsADigestButCannotEditOrToggleIt() {
+        viewer = true
+        render()
+        openTriggers()
+        compose.onNodeWithContentDescription("Enable Morning PR digest").assertIsNotEnabled()
+        compose.onNodeWithTag("trigger-row-digest").performClick()
+        compose.onNodeWithTag("trigger-instruction").assertIsDisplayed()
+        compose.onAllNodesWithText("Weekdays at 09:00 UTC").onLast().assertIsDisplayed()
+        compose.onNodeWithTag("trigger-edit").assertDoesNotExist()
+        compose.onNodeWithText("Ask here to change this trigger.").assertDoesNotExist()
+    }
+
+    @Test fun summaryWithoutTriggersAsksHere() {
         none = true
         render()
+        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("conversation-trigger-entry") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("conversation-trigger-entry").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("Ask here to schedule recurring work.").fetchSemanticsNodes().isNotEmpty() }
     }

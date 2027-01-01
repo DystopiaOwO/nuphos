@@ -1,6 +1,7 @@
 import { beforeEach, expect, test } from 'bun:test'
 
 import { buildPendingUserMessage, enqueuePendingUserMessage } from '@/lib/agent/pending-messages'
+import { claimAgentRunForSession } from '@/lib/agent/run-admission'
 import { rememberRuntimeState } from '@/lib/claude-code-preview/runtime-state-store'
 import { useAgentRunStore } from '@/lib/test/doubles/agent-run-store'
 import { useDb } from '@/lib/test/doubles/db'
@@ -122,6 +123,21 @@ test('a turn its runtime still calls active after its run ended is ready, not wo
   expect(row?.activeRun).toBeNull()
 })
 
+test('a request its ended run left waiting stays listed, so the app can answer it', async () => {
+  const requests = [{ kind: 'client-tool', waitId: 'wait-1' }]
+
+  rememberRuntimeState(
+    'team-a',
+    'openab-paused',
+    { state: 'active', phase: 'waiting_for_input', schemaVersion: 2, requests } as never,
+    'paused',
+  )
+  const [row] = await list('paused')
+
+  expect(row?.runtimeState).toMatchObject({ state: 'active', requests })
+  expect(row?.activeRun).toBeNull()
+})
+
 test('a page asks the run store once, not once per row', async () => {
   runs.set('b', { streamId: 'stream-b', startedAt: '2026-10-14T18:00:00.000Z' })
   const rows = await list('a', 'b', 'c')
@@ -229,4 +245,76 @@ test("a group chat says so, so a client never takes it for a Bot's 1:1 chat", as
 
   expect(group?.group).toBe(true)
   expect(chat?.group).toBeUndefined()
+})
+
+const failedReply = (sessionId: string) =>
+  rememberRuntimeState(
+    'team-a',
+    `openab-${sessionId}`,
+    {
+      state: 'idle',
+      schemaVersion: 2,
+      phase: 'failed',
+      label: 'Failed',
+      actions: { send: true, cancel: false, steer: false },
+      lastOutcome: { error: { message: 'workspace routing discovery failed' } },
+      epoch: 'runtime-1',
+      revision: 1,
+    } as never,
+    sessionId,
+  )
+
+const waiting = (sessionId: string, fields: object) =>
+  enqueuePendingUserMessage('user-a', sessionId, {
+    ...buildPendingUserMessage({ source: 'agent.thread', renderedText: 'Check it' }),
+    ...fields,
+  })
+
+const shown = async (sessionId: string) =>
+  (await list(sessionId))[0]!.runtimeState as { phase?: string; lastOutcome?: unknown }
+
+test('a failure whose message the queue will send again is not listed', async () => {
+  failedReply('retried')
+  await waiting('retried', { attempts: 1 })
+  const state = await shown('retried')
+
+  expect(state.phase).toBe('idle')
+  expect(state.lastOutcome).toBeUndefined()
+})
+
+test('a failure is not listed while a turn holds the session for its next try', async () => {
+  failedReply('trying')
+  const release = await claimAgentRunForSession('user-a', 'trying')
+
+  expect((await shown('trying')).phase).toBe('idle')
+  release!()
+  expect((await shown('trying')).phase).toBe('failed')
+})
+
+test.each([
+  ['given up', undefined],
+  ['followed by a message no turn has taken', {}],
+  ['held by the usage limit', { attempts: 1, usageHold: {} }],
+  ['retried with a set wait, maybe without end', { attempts: 3, retryAfter: '2099-01-01' }],
+])('a failure %s stays listed', async (name, fields) => {
+  failedReply(name)
+  if (fields) await waiting(name, fields)
+
+  expect((await shown(name)).phase).toBe('failed')
+})
+
+test('a forgotten failure is listed until its message is queued to be sent again', async () => {
+  const phase = async () =>
+    (
+      (await serializeConversationList(
+        [{ sessionId: 'forgotten', userId: 'user-a', teamId: 'team-a', forgottenFailure: 'Gone' }],
+        { userId: 'user-a' } as never,
+        'team-a',
+        'en',
+      )) as { runtimeState: { phase?: string } }[]
+    )[0]!.runtimeState.phase
+
+  expect(await phase()).toBe('failed')
+  await waiting('forgotten', { attempts: 1 })
+  expect(await phase()).toBe('idle')
 })

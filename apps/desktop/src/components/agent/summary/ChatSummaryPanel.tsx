@@ -5,6 +5,7 @@ import { usePaneId } from '../../../app/workspace/WorkspacePaneContext'
 import { t } from '../../../i18n'
 import { useAgentRuntimeStates } from '../../../lib/agentRuntimeStates'
 import { setChatSummaryOpen, useChatSummaryDocked } from '../../../lib/chatSummaryPanel'
+import { useLiveToolOutputs } from '../../../lib/liveToolOutput'
 import { shellsFromRuntimeState } from '../panel/shells'
 
 import { BackgroundTasksSection } from './ChatSummaryBackgroundTasks'
@@ -43,11 +44,10 @@ type Props = {
   onOpenSession: (sessionId: string) => void
   /** Opens the conversation in the main pane at the message asking this question. */
   onOpenRequest: (sessionId: string, target?: JournalChatTarget) => void
-  /** Where a question under "Needs your input" opens instead: a Bot's details send it to the Inbox. */
-  onSelectRequest?: (request: SessionInputRequest) => void
-  requests: SessionInputRequest[]
-  requestsLoaded: boolean
-  requestsFailed: boolean
+  /** The questions under "Needs your input"; a Bot's details leave them to the Inbox. */
+  requests?: SessionInputRequest[]
+  requestsLoaded?: boolean
+  requestsFailed?: boolean
   /** Drawn first, above everything the chat did: a Bot chat's card of the Bot. With it, no Changes. */
   lead?: ReactNode
   /** Drawn after the Task actions: what the Bot may use. */
@@ -114,10 +114,9 @@ function SummaryBody({
   onOpenLink,
   onOpenSession,
   onOpenRequest,
-  onSelectRequest,
   requests,
-  requestsLoaded,
-  requestsFailed,
+  requestsLoaded = false,
+  requestsFailed = false,
   lead,
   access,
   teammates,
@@ -135,7 +134,6 @@ function SummaryBody({
   const [selected, setSelected] = useState<SessionInputRequest | null>(null)
   // Its own question is answered in its own chat, not in a second copy beside it.
   const select = (request: SessionInputRequest) => {
-    if (onSelectRequest) return onSelectRequest(request)
     if (request.sessionId !== sessionId) return setSelected(request)
     const { id, question, options } = request.inputRequest
 
@@ -145,10 +143,14 @@ function SummaryBody({
   const { loaded, conversation, threads, outputs } = useChatSummary(sessionId, teamId)
   // The lists that listed these threads published their states to the shared store.
   const runtimeStates = useAgentRuntimeStates()
+  const liveToolOutputs = useLiveToolOutputs()
   const subAgents = subAgentsOf(threads, runtimeStates)
   const triggerHome = summaryTriggerHome(sessionId, conversation)
   const changes = changesOf(conversation?.linkedResources ?? [])
-  const background = shellsFromRuntimeState(runtimeStates.get(sessionId))
+  const background = shellsFromRuntimeState(
+    runtimeStates.get(sessionId),
+    liveToolOutputs.get(sessionId),
+  )
   const { floating, style } = useSummaryPlacement(frameRef, selected !== null, docked)
 
   useDismissOutside(rootRef, dismiss, floating && !closing, popover)
@@ -166,7 +168,7 @@ function SummaryBody({
         <SessionInputReply
           key={inputRequestKey(selected)}
           request={selected}
-          requests={requests}
+          requests={requests ?? []}
           teamId={teamId}
           onSelect={select}
           onBack={() => setSelected(null)}
@@ -176,12 +178,14 @@ function SummaryBody({
       ) : (
         <>
           {lead}
-          <SessionInputQueue
-            requests={requests}
-            loaded={requestsLoaded}
-            failed={requestsFailed}
-            onSelect={select}
-          />
+          {requests && (
+            <SessionInputQueue
+              requests={requests}
+              loaded={requestsLoaded}
+              failed={requestsFailed}
+              onSelect={select}
+            />
+          )}
           {conversation && <ChatSummaryTaskActions conversation={conversation} teamId={teamId} />}
           {!loaded && <Skeleton />}
           <SummaryLayout

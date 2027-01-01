@@ -184,7 +184,7 @@ export async function setConversationPreviewAttachment(
   // The settings the agent confirmed for a new session, its defaults included.
   await updateConversationSettings(
     { sessionId, teamId },
-    { $set: { claudeCodePreview: attachment } },
+    { $set: { claudeCodePreview: attachment }, $unset: { forgottenFailure: '' } },
     { actorId: 'system', via: 'session_start' },
   )
 }
@@ -192,19 +192,27 @@ export async function setConversationPreviewAttachment(
 /**
  * Forgets a session its agent lost, so the next prompt opens a new one, as a brand-new
  * conversation does, starting from the settings the lost one ran with. An empty pick leaves the
- * stored one alone. Only that session: one opened since is kept.
+ * stored one alone. Only that session: one opened since is kept. What failed is kept until the
+ * next session opens: the runtime's record of it goes with the session.
  */
 export async function forgetConversationPreviewSession(
   sessionId: string,
   teamId: string,
   openabSessionId: string,
   initialSessionConfig?: RuntimeDefaults,
+  failure?: string,
 ): Promise<void> {
   const pick = initialSessionConfig && Object.keys(initialSessionConfig).length > 0
 
   await updateConversationSettings(
     { sessionId, teamId, 'claudeCodePreview.openabSessionId': openabSessionId },
-    { $unset: { claudeCodePreview: '' }, ...(pick ? { $set: { initialSessionConfig } } : {}) },
+    {
+      $unset: { claudeCodePreview: '' },
+      $set: {
+        ...(pick ? { initialSessionConfig } : {}),
+        ...(failure ? { forgottenFailure: failure } : {}),
+      },
+    },
     { actorId: 'system', via: 'session_lost' },
   )
 }
@@ -220,6 +228,27 @@ export async function keepFirstSessionPick(
     { sessionId, teamId, claudeCodePreview: { $exists: false } },
     { $set: { initialSessionConfig: pick } },
     by,
+  )
+}
+
+/** A person's Stop, kept for a prompt the runtime has not had: it never hears of the Stop. */
+export async function markConversationStopped(userId: string, sessionId: string): Promise<void> {
+  await agentConversations().updateOne({ userId, sessionId }, { $set: { stoppedAt: new Date() } })
+}
+
+export async function conversationStoppedSince(sessionId: string, since: Date): Promise<boolean> {
+  return Boolean(
+    await agentConversations().findOne(
+      { sessionId, stoppedAt: { $gte: since } },
+      { projection: { _id: 1 } },
+    ),
+  )
+}
+
+export async function markConversationRetracted(sessionId: string, teamId: string): Promise<void> {
+  await agentConversations().updateOne(
+    { sessionId, teamId },
+    { $set: { claudeCodePreviewRetractedAt: new Date() } },
   )
 }
 
@@ -247,4 +276,18 @@ export async function setConversationInstructionsDigest(
     { sessionId, teamId },
     { $set: { instructionsDigest: digest } },
   )
+}
+
+/**
+ * Whether computer access was lost for this turn. A cancel sent while the turn was still being
+ * prepared found nothing at the runtime to stop.
+ */
+export async function isTurnRevoked(sessionId: string, turnKey?: string): Promise<boolean> {
+  if (!turnKey) return false
+  const revoked = await agentConversations().findOne(
+    { sessionId, 'claudeCodePreviewContext.revokedTurnKey': turnKey },
+    { projection: { _id: 1 } },
+  )
+
+  return revoked !== null
 }

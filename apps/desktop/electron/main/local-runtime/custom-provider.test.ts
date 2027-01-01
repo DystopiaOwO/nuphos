@@ -8,12 +8,12 @@ import { test } from 'node:test'
 import { prepareClaudeHome, prepareIsolatedAgentHome } from './agent-home.ts'
 import { openabConfigToml, openabEnv } from './config.ts'
 import { codexProviderConfig, prepareCodexCatalog } from './custom-provider-codex.ts'
+import { checkCustomProvider, saveCustomProvider } from './custom-provider-save.ts'
 import {
-  checkCustomProvider,
   customProviderLaunch,
   parseCustomProvider,
+  providerAccount,
   readCustomProviders,
-  saveCustomProvider,
 } from './custom-provider.ts'
 import { withProviderKey, withProviderStatus } from './custom-provider-local.ts'
 
@@ -62,6 +62,31 @@ test('a base URL is HTTPS, or HTTP to this computer, and never carries credentia
   assert.throws(() => parseCustomProvider({ ...gateway, models: ['two words'] }))
 })
 
+test('a pasted endpoint URL is read as its base URL, also when already saved', (t) => {
+  const dir = tempDir(t)
+
+  for (const endpoint of ['/responses', '/chat/completions', '/responses/'])
+    assert.equal(
+      parseCustomProvider({ baseUrl: `https://gw.example.com/v1${endpoint}` }).baseUrl,
+      'https://gw.example.com/v1',
+    )
+  for (const baseUrl of [
+    'https://gw.example.com/responses-proxy/v1',
+    'https://gw.example.com/v1?next=/responses',
+    'https://responses',
+    'https://chat/completions',
+  ])
+    assert.equal(parseCustomProvider({ baseUrl }).baseUrl, baseUrl)
+
+  // Saved as it was pasted, before the endpoint was cut off.
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    path.join(dir, 'custom-providers.json'),
+    JSON.stringify({ opencode: { baseUrl: `${gateway.baseUrl}/responses`, models: ['m'] } }),
+  )
+  assert.equal(readCustomProviders(dir).opencode?.baseUrl, gateway.baseUrl)
+})
+
 const realFetch = globalThis.fetch
 
 // Only this computer's test server is really asked. The other providers here (gw.example.com)
@@ -99,15 +124,22 @@ test('Codex refuses a provider that does not serve the Responses API, asked with
     )
   assert.deepEqual(seen, [
     { url: '/v1/responses', auth: 'Bearer sk-gw-secret', body: '{}' },
-    { url: '/v1/chat/completions/responses', auth: 'Bearer sk-gw-secret', body: '{}' },
+    { url: '/v1/responses', auth: 'Bearer sk-gw-secret', body: '{}' },
   ])
   assert.equal(store.items.size, 0)
   assert.equal(readCustomProviders(dir).codex, undefined)
 
   // An edit without a key is asked with the stored one; Claude Code is not asked at all.
-  await saveCustomProvider(store, dir, 'codex', { ...gateway, apiKey: 'sk-gw' })
+  const base = `http://127.0.0.1:${port}`
+
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    path.join(dir, 'custom-providers.json'),
+    JSON.stringify({ codex: { baseUrl: `${base}/gw`, models: [] } }),
+  )
+  await store.set(providerAccount(dir, 'codex'), 'sk-gw')
   await assert.rejects(
-    saveCustomProvider(store, dir, 'codex', { baseUrl: `http://127.0.0.1:${port}/v1` }),
+    saveCustomProvider(store, dir, 'codex', { baseUrl: `${base}/v1` }),
     /Responses API/u,
   )
   assert.equal(seen.at(-1)?.auth, 'Bearer sk-gw')
@@ -119,6 +151,7 @@ test('Codex refuses a provider that does not serve the Responses API, asked with
 })
 
 test('Test connection sends each CLI’s one request and says what it found', async (t) => {
+  const dir = tempDir(t)
   const store = memoryStore()
   const seen: { method?: string; url?: string; key?: string }[] = []
   const server = createServer((req, res) => {
@@ -171,9 +204,14 @@ test('Test connection sends each CLI’s one request and says what it found', as
       failure: { reason: 'key', request: 'POST /responses → 401 Unauthorized' },
     },
   )
-  // The stored key stands in for an empty field.
-  await store.set('u1:codex', 'sk-good')
-  assert.deepEqual(drop(await checkCustomProvider(store, 'u1', 'codex', { baseUrl: base })), {
+  // The stored key stands in for an empty field, on the server it was saved for.
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    path.join(dir, 'custom-providers.json'),
+    JSON.stringify({ codex: { baseUrl: `${base}/gw`, models: [] } }),
+  )
+  await store.set(providerAccount(dir, 'codex'), 'sk-good')
+  assert.deepEqual(drop(await checkCustomProvider(store, dir, 'codex', { baseUrl: base })), {
     host,
     reached: true,
     failure: { reason: 'api', request: 'POST /responses → 404 Not Found' },
@@ -182,11 +220,129 @@ test('Test connection sends each CLI’s one request and says what it found', as
     checkCustomProvider(store, 'u1', 'claude-code', { baseUrl: base }),
     /Enter the API key/u,
   )
+  // Another port is another server.
+  await assert.rejects(
+    checkCustomProvider(store, dir, 'codex', { baseUrl: `http://127.0.0.1:1/v1` }),
+    /"code":"custom_provider_key_required"/u,
+  )
   server.close()
   assert.deepEqual(
-    await checkCustomProvider(store, 'u1', 'codex', { baseUrl: `http://127.0.0.1:1/v1` }),
+    await checkCustomProvider(store, 'u1', 'codex', {
+      baseUrl: `http://127.0.0.1:1/v1`,
+      apiKey: 'sk-good',
+    }),
     { host: '127.0.0.1:1', reached: false },
   )
+})
+
+test('Test connection follows a redirect within the host and reports one to another', async (t) => {
+  const elsewhere: string[] = []
+  const other = createServer((req, res) => {
+    elsewhere.push(req.url ?? '')
+    res.writeHead(200).end('{"data":[]}')
+  })
+  const seen: string[] = []
+  // `/302/away/…` points to the other server, `/302/here/…` to this one's `/final/…`.
+  const server = createServer((req, res) => {
+    const [, status, to, ...rest] = (req.url ?? '').split('/')
+
+    seen.push(`${req.method} ${req.url}`)
+    if (status === 'final') return res.writeHead(200).end('{"data":[{"id":"model-a"}]}')
+    const location = to === 'here' ? `/final/${rest.join('/')}` : `${target}/v1`
+
+    res.writeHead(Number(status), { location }).end()
+  })
+
+  for (const one of [other, server])
+    await new Promise<void>((resolve) => one.listen(0, '127.0.0.1', resolve))
+  const target = `http://localhost:${(other.address() as AddressInfo).port}`
+
+  t.after(() => {
+    delete process.env.NUPHOS_E2E_AZURE_ORIGIN
+    server.close()
+    other.close()
+  })
+  const { port } = server.address() as AddressInfo
+  const azure = { type: 'azure', baseUrl: 'https://acme-openai.openai.azure.com' }
+  const cases = [
+    ['claude-code', 'GET', '/v1/models'],
+    ['codex', 'POST', '/responses'],
+    ['opencode', 'GET', '/models'],
+    ['antigravity', 'GET', '/v1beta/models'],
+    ['codex', 'GET', '/openai/models?api-version=2024-10-21', azure],
+  ] as const
+
+  for (const [provider, method, route, resource] of cases)
+    for (const answer of ['302 Found', '307 Temporary Redirect']) {
+      const status = answer.slice(0, 3)
+      const ask = (to: string) => {
+        const baseUrl = `http://127.0.0.1:${port}/${status}/${to}`
+
+        process.env.NUPHOS_E2E_AZURE_ORIGIN = baseUrl
+
+        return checkCustomProvider(memoryStore(), 'u1', provider, {
+          baseUrl,
+          ...resource,
+          apiKey: 'sk-good',
+          models: ['model-a'],
+        })
+      }
+      const away = await ask('away')
+
+      assert.ok(away.reached)
+      assert.deepEqual(away.failure, {
+        reason: 'redirect',
+        request: `${method} ${route} → ${answer} → ${target}`,
+      })
+      const here = await ask('here')
+
+      assert.ok(here.reached)
+      assert.equal(here.failure, undefined)
+      assert.equal(seen.at(-1), `${status === '307' ? method : 'GET'} /final${route}`)
+    }
+  assert.deepEqual(elsewhere, [])
+
+  // Codex is checked again when it is saved.
+  await assert.rejects(
+    saveCustomProvider(memoryStore(), tempDir(t), 'codex', {
+      baseUrl: `http://127.0.0.1:${port}/302/away`,
+      apiKey: 'sk-good',
+      models: [],
+    }),
+    /redirects to another address/u,
+  )
+})
+
+test('a redirect stays with one server: its host, its port, and https once there', async (t) => {
+  const locations: Record<string, string> = {}
+  const asked: string[] = []
+
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    asked.push(url)
+    const location = locations[url]
+
+    return location
+      ? new Response(null, { status: 301, headers: { location } })
+      : new Response('{"data":[]}')
+  })
+  const check = async (from: string, to: string) => {
+    asked.length = 0
+    locations[`${from}/v1/models`] = to
+    const found = await checkCustomProvider(memoryStore(), 'u1', 'claude-code', {
+      baseUrl: from,
+      apiKey: 'sk-good',
+      models: ['model-a'],
+    })
+
+    return [found.reached && found.failure?.reason, asked.length]
+  }
+
+  assert.deepEqual(await check('http://localhost', 'https://localhost/v1/models'), [undefined, 2])
+  assert.deepEqual(await check('https://a.example', 'http://a.example/v1/models'), ['redirect', 1])
+  assert.deepEqual(await check('https://b.example', 'https://b.example:8443/'), ['redirect', 1])
+  assert.deepEqual(await check('https://c.example', 'https://api.c.example/'), ['redirect', 1])
+  // One that never ends is given up on, and is no success.
+  assert.deepEqual(await check('https://d.example', '/v1/models'), ['api', 6])
 })
 
 test('Codex on Azure tests the resource with its own header, against the stand-in origin', async (t) => {
@@ -478,4 +634,112 @@ test('a key that cannot be read signs the agent out and keeps it from starting',
     await assert.rejects(process.start(options))
   }
   assert.equal(started, 0)
+})
+
+test('a stored key never goes to another server than the one it was saved for', async (t) => {
+  const dir = tempDir(t)
+  const store = memoryStore()
+  const claude = { baseUrl: 'https://gw.example/v1', models: [] }
+
+  await saveCustomProvider(store, dir, 'claude-code', { ...claude, apiKey: 'sk-gw' })
+  for (const baseUrl of ['https://other.example/v1', 'https://gw.example:8443/v1'])
+    await assert.rejects(
+      saveCustomProvider(store, dir, 'claude-code', { ...claude, baseUrl }),
+      /"code":"custom_provider_key_required"/u,
+    )
+  assert.equal(readCustomProviders(dir)['claude-code']?.baseUrl, claude.baseUrl)
+  // Another path on that server keeps it.
+  await saveCustomProvider(store, dir, 'claude-code', { baseUrl: 'https://gw.example/v2' })
+  assert.equal(readCustomProviders(dir)['claude-code']?.baseUrl, 'https://gw.example/v2')
+  assert.equal(await store.get(providerAccount(dir, 'claude-code')), 'sk-gw')
+
+  // OpenCode's gateway on this computer needs no key, so the old server's is deleted.
+  const models = ['llama3']
+
+  await saveCustomProvider(store, dir, 'opencode', { ...claude, models, apiKey: 'sk-open' })
+  await saveCustomProvider(store, dir, 'opencode', { baseUrl: 'http://127.0.0.1:4000/v1', models })
+  assert.equal(await store.get(providerAccount(dir, 'opencode')), null)
+  assert.equal(
+    (await customProviderLaunch(store, 'opencode', path.join(dir, 'home')))?.env[
+      'NUPHOS_OPENCODE_PROVIDER_KEY'
+    ],
+    undefined,
+  )
+})
+
+test('a provider that cannot be written leaves no key for the one saved before it', async (t) => {
+  const dir = tempDir(t)
+  const store = memoryStore()
+
+  await saveCustomProvider(store, dir, 'claude-code', { ...gateway, apiKey: 'sk-old' })
+  const { set } = store
+
+  // The key is stored, then the file it goes with turns out not to be writable.
+  store.set = async (account, key) => {
+    await set(account, key)
+    rmSync(path.join(dir, 'custom-providers.json'))
+    mkdirSync(path.join(dir, 'custom-providers.json'))
+  }
+  await assert.rejects(
+    saveCustomProvider(store, dir, 'claude-code', {
+      baseUrl: 'https://other.example/v1',
+      models: [],
+      apiKey: 'sk-new',
+    }),
+    /EISDIR/u,
+  )
+  assert.equal(store.items.size, 0)
+})
+
+test('two saves at once leave one server with its own key', async (t) => {
+  const dir = tempDir(t)
+  const store = memoryStore()
+  const { set } = store
+  const save = (name: string) =>
+    saveCustomProvider(store, dir, 'claude-code', {
+      baseUrl: `https://${name}.example/v1`,
+      models: [],
+      apiKey: `sk-${name}`,
+    })
+
+  // The first save's store answers last.
+  store.set = async (account, key) => {
+    await set(account, key)
+    await new Promise((resolve) => setTimeout(resolve, key === 'sk-a' ? 20 : 0))
+  }
+  await Promise.all([save('a'), save('b')])
+  assert.equal(readCustomProviders(dir)['claude-code']?.baseUrl, 'https://b.example/v1')
+  assert.equal(store.items.get('u1:claude-code'), 'sk-b')
+})
+
+test('moving to a server that needs no key fails while the old key cannot be deleted', async (t) => {
+  const dir = tempDir(t)
+  const store = memoryStore()
+  const local = { baseUrl: 'http://127.0.0.1:4000/v1', models: ['llama3'] }
+  const locked = () => Promise.reject(new Error('The keychain is locked.'))
+
+  await saveCustomProvider(store, dir, 'opencode', { ...gateway, apiKey: 'sk-open' })
+  store.get = locked
+  store.delete = locked
+  await assert.rejects(saveCustomProvider(store, dir, 'opencode', local), /locked/u)
+  assert.equal(readCustomProviders(dir).opencode?.baseUrl, gateway.baseUrl)
+
+  // With none saved before it, a computer without a credential store can still use one.
+  const other = tempDir(t)
+
+  await saveCustomProvider(store, other, 'opencode', local)
+  assert.equal(readCustomProviders(other).opencode?.baseUrl, local.baseUrl)
+
+  // And change it later.
+  const moved = { ...local, baseUrl: 'http://127.0.0.1:5000/v1' }
+
+  await saveCustomProvider(store, other, 'opencode', moved)
+  assert.equal(readCustomProviders(other).opencode?.baseUrl, moved.baseUrl)
+})
+
+test('a base URL is at most as long as the backend passes on', () => {
+  const url = (length: number) => 'https://gw.example/'.padEnd(length, 'a')
+
+  assert.equal(parseCustomProvider({ baseUrl: url(4096) }).baseUrl, url(4096))
+  assert.throws(() => parseCustomProvider({ baseUrl: url(4097) }), /base URL/u)
 })

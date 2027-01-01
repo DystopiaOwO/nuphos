@@ -2,6 +2,7 @@ import type {
   AgentChatDeepLinkPayload,
   AgentChatSkillId,
   AgentChatSkillInstallResult,
+  BoardCreateInput,
   AgentChatSkillStatus,
   AgentChatSkillTarget,
   AgentChatSkillUninstallResult,
@@ -157,14 +158,14 @@ export type WindowAppApi = WindowMacPermissionsApi & {
   archSaveDiagram(
     teamId: string,
     diagramId: string,
-    patch: { name?: string; nodes?: Diagram['nodes']; views?: Diagram['views'] },
+    patch: Partial<Pick<Diagram, 'name' | 'nodes' | 'views' | 'updatedAt'>>,
   ): Promise<Diagram>
   archDeleteDiagram(teamId: string, diagramId: string): Promise<void>
   designsList(teamId: string): Promise<DesignSummary[]>
   designsStamp(teamId: string, designId: string): Promise<{ updatedAt: string }>
   designsGet(teamId: string, designId: string): Promise<Design>
   designsCreate(teamId: string, input: { name?: string; pages?: DesignPage[] }): Promise<Design>
-  boardsCreate(teamId: string, input: { title: string; html: string }): Promise<{ id: string }>
+  boardsCreate(teamId: string, input: BoardCreateInput): Promise<{ id: string; updated?: boolean }>
   designsReplace(
     teamId: string,
     designId: string,

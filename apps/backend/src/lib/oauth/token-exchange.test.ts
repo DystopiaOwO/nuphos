@@ -15,6 +15,7 @@ import { useAgentsIdentity } from '@/lib/test/doubles/agents-identity'
 import { real as realOptions, useCredentialOptions } from '@/lib/test/doubles/credential-options'
 import { useTokenRevocation } from '@/lib/test/doubles/token-revocation'
 import { registerOauthTokenRoute } from '@/routes/oauth/token'
+import { createRouter } from '@/routes/registry/router'
 
 import { EXCHANGED_TOKEN_MAX_TTL_SEC, TOKEN_EXCHANGE_GRANT } from './token-exchange'
 
@@ -24,9 +25,11 @@ import type { AgentRef } from '@/lib/agents/identity'
 useTokenRevocation({ isTokenRevoked: async () => false, inheritRevocation: async () => false })
 
 const JWT = 'urn:ietf:params:oauth:token-type:jwt'
-const app = new Hono()
+const router = createRouter('/oauth', new Hono())
 
-registerOauthTokenRoute(app)
+registerOauthTokenRoute(router)
+
+const app = router.mount()
 
 const selection = {
   awsRoleIds: ['role-1', 'role-2'],
@@ -245,6 +248,13 @@ test('a repeated single-valued field keeps its last value', async () => {
   })
 
   expect(status).toBe(200)
+})
+
+test('limits one subject token without Redis', async () => {
+  const fields = { subject_token: await subject(), resource: 'credential:aws/role-1' }
+
+  for (let i = 0; i < 60; i++) expect((await exchange(fields)).status).toBe(200)
+  expect((await exchange(fields)).status).toBe(429)
 })
 
 test('refuses credentials a limited token could not use', async () => {

@@ -18,8 +18,18 @@ function path(teamId: string, runtimeId?: string): string {
   return runtimeId ? `${base}/${encodeURIComponent(runtimeId)}` : base
 }
 
+/** A refused sign-in reads signed out here. The backend leaves `signedIn` as the computer
+ *  reports it, so that nothing there stops the turn that would clear the refusal. */
+export function refusedAsSignedOut(instance: RuntimeInstance): RuntimeInstance {
+  return instance.local?.signInRefused
+    ? { ...instance, local: { ...instance.local, signedIn: false } }
+    : instance
+}
+
 export async function listRuntimeInstances(teamId: string): Promise<RuntimeInstance[]> {
-  return (await call<{ runtimes: RuntimeInstance[] }>('GET', path(teamId))).runtimes
+  const { runtimes } = await call<{ runtimes: RuntimeInstance[] }>('GET', path(teamId))
+
+  return runtimes.map(refusedAsSignedOut)
 }
 export function updateRuntimeInstance(
   teamId: string,
@@ -103,11 +113,15 @@ export function getRuntimeModelConfig(
   })
 }
 
+/** Updates the computer's Nuphos, or only the agent CLI `target` names. */
 export function requestRuntimeUpdate(
   teamId: string,
   runtimeId: string,
-): Promise<{ version: string }> {
-  return call('POST', `${path(teamId, runtimeId)}/update`, undefined, { retry: false })
+  target?: string,
+): Promise<unknown> {
+  return call('POST', `${path(teamId, runtimeId)}/update`, target ? { target } : undefined, {
+    retry: false,
+  })
 }
 
 export function readRuntimeFile(

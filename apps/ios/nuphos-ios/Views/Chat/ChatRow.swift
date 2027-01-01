@@ -43,8 +43,9 @@ enum ChatRow: Identifiable, Equatable {
     case activity(text: String, live: Bool)
     /// The message being uploaded, before the server has it.
     case sending
-    /// A message the server never took, kept in place to retry or edit.
-    case failed
+    /// A message the server never took, kept in place to retry or edit. It
+    /// carries why, so the bubble redraws when that changes.
+    case failed(error: String?)
     case hint(id: String, text: String, isError: Bool)
     case event(id: String, event: ChatMessage.Event)
     /// A question someone answered, in place of the notice that told the agent.
@@ -67,18 +68,45 @@ enum ChatRow: Identifiable, Equatable {
 }
 
 extension ChatRow {
+    /// The row that shows a message: a person's, sent on its own or into a running turn, or an answer's first text.
+    static func rowID(for messageId: String, in rows: [ChatRow]) -> String? {
+        let sent = ["user.\(messageId)", "steering.\(messageId)", "event.\(messageId)"]
+        return rows.first { sent.contains($0.id) }?.id ?? rows.first {
+            if case .assistantText(_, messageId, _, _) = $0 { return true }
+            return false
+        }?.id
+    }
+
     /// A user-role message's row, a steering receipt's too: an agent's or a
     /// system's is an event line, a person's a bubble.
     static func userRow(_ message: ChatMessage, id: String, messageId: String, fallback: ChatMessage.Sender? = nil) -> ChatRow? {
         if let event = message.event { return .event(id: id, event: event) }
         let text = message.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let images = message.parts.compactMap { part -> String? in
-            if case .file(let f) = part, f.mediaType.hasPrefix("image/") { return f.url }
-            return nil
+        let photos = message.parts.compactMap { part -> ChatPart.FilePart? in
+            guard case .file(let file) = part, file.mediaType.hasPrefix("image/") else { return nil }
+            return file
         }
-        let transfers = message.parts.compactMap(TransferUpload.init)
-        guard !text.isEmpty || !images.isEmpty || !transfers.isEmpty else { return nil }
-        return .user(id: id, messageId: messageId, text: text, images: images, sender: message.sender ?? fallback, transfers: transfers)
+        let transfers = uploads(message.parts.compactMap(TransferUpload.init), besides: photos.map(\.filename))
+        guard !text.isEmpty || !photos.isEmpty || !transfers.isEmpty else { return nil }
+        return .user(id: id, messageId: messageId, text: text, images: photos.map(\.url), sender: message.sender ?? fallback, transfers: transfers)
+    }
+
+    /// The uploads, each file that is one of the message's own photos marked with it: Android sends
+    /// a photo both ways, and it shows once (#8846). The message's copy shows, because an upload
+    /// expires; the file keeps its place, which is the photo's number.
+    private static func uploads(_ uploads: [TransferUpload], besides photos: [String?]) -> [TransferUpload] {
+        var photos = PhotoNames(photos)
+        return uploads.map { upload in
+            var upload = upload
+            // A legacy instruction joins its names with ", ", so one name holding that was read as several files.
+            let whole = upload.files.map(\.fileName).joined(separator: ", ")
+            if upload.files.count > 1, let photo = photos.take(whole) {
+                upload.files = [.init(fileName: whole, photo: photo)]
+            } else {
+                for index in upload.files.indices { upload.files[index].photo = photos.take(upload.files[index].fileName) }
+            }
+            return upload
+        }
     }
 
     static func assistantRows(_ message: ChatMessage, live: Bool, lastApprovalCallId: String?) -> [ChatRow] {

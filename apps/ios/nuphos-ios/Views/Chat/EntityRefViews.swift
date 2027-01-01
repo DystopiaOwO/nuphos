@@ -9,7 +9,7 @@ extension ResolvedEntity.Tone {
         case .quiet: Theme.muted
         case .attention: Theme.attention
         case .success: Theme.success
-        case .warning: Theme.paused
+        case .warning: Theme.warning
         }
     }
 }
@@ -32,7 +32,7 @@ private struct EntityGlyph: View {
             }
         case .trigger:
             if entity.status == "paused" {
-                LucideIcon("pause", size: size).foregroundStyle(Theme.paused)
+                LucideIcon("pause", size: size).foregroundStyle(Theme.warning)
             } else {
                 LucideIcon("clock", size: size).foregroundStyle(Theme.body)
             }
@@ -66,7 +66,7 @@ private struct EntityLead: View {
     private var tint: Color {
         switch entity.status {
         case "pending": Theme.attention.opacity(0.1)
-        case "paused": Theme.paused.opacity(0.1)
+        case "paused": Theme.warning.opacity(0.1)
         default: Theme.sunken
         }
     }
@@ -307,20 +307,94 @@ struct EntityChip: View {
     }
 }
 
-/// A to-do or Inbox card opened over the chat, so the chat stays where it was. An Inbox card
-/// still open is answered here; any other shows as it is now.
+/// An object opening over a chat or the Inbox: one a question's link names, until it is read, or one already read.
+enum OpeningEntity: Equatable {
+    case link(EntityRef)
+    case read(ResolvedEntity)
+}
+
+extension OpeningEntity? {
+    /// Starts opening `ref`, unless an object is already open: one tap on a link can be reported twice, and the
+    /// second would close the sheet the first opened.
+    mutating func follow(_ ref: EntityRef) {
+        if case .read = self { return }
+        self = .link(ref)
+    }
+}
+
+extension View {
+    /// Opens the object in `opening` where it lives: a Trigger among its Bot's, a Bot or Task as its chat, and
+    /// a to-do or Inbox card in a sheet, as is a linked one the viewer cannot see. `onLink` opens a link in that
+    /// sheet's question once the sheet has closed.
+    func opensEntity(_ opening: Binding<OpeningEntity?>, questions: OpenQuestions?, inInbox: Bool,
+                     onOpenTask: @escaping (String) -> Void, onLink: @escaping (URL) -> Void) -> some View {
+        modifier(EntityOpener(opening: opening, questions: questions, inInbox: inInbox, onOpenTask: onOpenTask, onLink: onLink))
+    }
+}
+
+private struct EntityOpener: ViewModifier {
+    @Binding var opening: OpeningEntity?
+    let questions: OpenQuestions?
+    let inInbox: Bool
+    let onOpenTask: (String) -> Void
+    let onLink: (URL) -> Void
+    @State private var next: URL?
+
+    private var link: EntityRef? { if case .link(let ref) = opening { ref } else { nil } }
+    private var shown: ResolvedEntity? { if case .read(let entity) = opening { entity } else { nil } }
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: link) {
+                guard let link, let questions else { return }
+                let entity = await questions.resolve([link])?[link] ?? .unavailable(link)
+                guard !Task.isCancelled else { return }
+                if entity.kind == .thread, entity.opens {
+                    opening = nil
+                    onOpenTask(entity.id)
+                } else {
+                    opening = .read(entity)
+                }
+            }
+            .sheet(isPresented: Binding(get: { shown != nil }, set: { if !$0 { opening = nil } }), onDismiss: {
+                guard let url = next else { return }
+                next = nil
+                onLink(url)
+            }) {
+                if let entity = shown, let questions {
+                    if entity.kind == .trigger, entity.opens, let bot = entity.target?.sessionId {
+                        ConversationTriggers(teamId: questions.teamId, sessionId: bot, token: questions.token, opening: entity.id)
+                    } else {
+                        EntitySheet(entity: entity, questions: questions, inInbox: inInbox, onOpenTask: onOpenTask) { next = $0 }
+                    }
+                }
+            }
+    }
+}
+
+/// A to-do or Inbox card opened over the chat or the Inbox, so what is under it stays where it was. An
+/// Inbox card still open is answered here; any other shows as it is now.
 struct EntitySheet: View {
     let entity: ResolvedEntity
     /// Opens the Task the object belongs to.
     let onOpenTask: (String) -> Void
+    /// Opens a link in its question, once the sheet has closed.
+    let open: (URL) -> Void
+    private let inInbox: Bool
 
+    @State private var decision: InboxRound?
     @State private var questions: OpenQuestions
     @Environment(\.dismiss) private var dismiss
 
-    init(entity: ResolvedEntity, token: String, teamId: String, onOpenTask: @escaping (String) -> Void) {
+    /// In the Inbox a card is answered in the Inbox's own `questions`, so its list drops it; a chat's list
+    /// only its Bot's, so there the sheet reads the card itself.
+    init(entity: ResolvedEntity, questions: OpenQuestions, inInbox: Bool, onOpenTask: @escaping (String) -> Void,
+         open: @escaping (URL) -> Void) {
         self.entity = entity
+        self.inInbox = inInbox
         self.onOpenTask = onOpenTask
-        _questions = State(initialValue: OpenQuestions(token: token, teamId: teamId))
+        self.open = open
+        _questions = State(initialValue: inInbox ? questions : OpenQuestions(token: questions.token, teamId: questions.teamId))
     }
 
     private var session: String? { entity.target?.sessionId }
@@ -329,27 +403,31 @@ struct EntitySheet: View {
     }
 
     var body: some View {
+        Group {
+            if let decision {
+                InboxRoundSheet(inbox: questions, round: decision, openSource: { onOpenTask($0.sessionId) },
+                                inInbox: inInbox, linked: true, open: open)
+            } else {
+                object.presentationDetents([.medium, .large])
+            }
+        }
+        .task {
+            guard entity.kind == .decision, entity.status == "pending", let session else { return }
+            if inInbox {
+                if question == nil { await questions.refresh() }
+            } else {
+                await questions.refresh { BotQuestions.open(rows: $0.filter { $0.sessionId == session }) }
+            }
+            if let question { decision = InboxRound(only: question) }
+        }
+    }
+
+    private var object: some View {
         NavigationStack {
             ScrollView {
-                Group {
-                    if let question {
-                        BotQuestionCard(
-                            question: question, showsFrom: false, onOpen: openTask, teamId: questions.teamId, questions: questions,
-                            onAnswer: { answer in
-                                Task { await questions.answer(question, with: answer) }
-                                dismiss()
-                            },
-                            onDismiss: {
-                                Task { await questions.dismiss(question) }
-                                dismiss()
-                            })
-                    } else {
-                        EntityRow(entity: entity).raisedCard(cornerRadius: Theme.Radius.card)
-                    }
-                }
-                .padding(16)
+                EntityRow(entity: entity).raisedCard(cornerRadius: Theme.Radius.card).padding(16)
             }
-            .navigationTitle(entity.kind == .todo ? "Todo" : "Inbox")
+            .navigationTitle(entity.line().kind)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
@@ -357,10 +435,6 @@ struct EntitySheet: View {
                     ToolbarItem(placement: .bottomBar) { Button("Open Task", action: openTask).accessibilityIdentifier("entity.openTask") }
                 }
             }
-        }
-        .task {
-            guard entity.kind == .decision, entity.status == "pending", let session else { return }
-            await questions.refresh { BotQuestions.open(rows: $0.filter { $0.sessionId == session }) }
         }
     }
 

@@ -1,8 +1,8 @@
 // The agent's GitHub and Linear handouts call personalGithubToken /
-// personalLinearToken with the turn's sender and fall back to the team token
-// when they return null. Gmail and Google Drive have no team token: their
-// handout returns personalGoogleToken or nothing. Refreshes rotate the stored
-// grant in place.
+// personalLinearToken (./team-handout) with the turn's sender and use the team
+// token only when the sender connected no account. Gmail and Google Drive have
+// no team token: their handout returns personalGoogleToken or nothing.
+// Refreshes rotate the stored grant in place.
 import { config } from '@/config'
 import { credentialSource, getConversationBySessionId } from '@/lib/agent/db'
 import { getDefaultClientCredentials } from '@/lib/byos/linear'
@@ -14,8 +14,9 @@ import {
 import { logError } from '@/lib/observability'
 import { CUSTOM_MCP_PROVIDER, personalCredentials } from '@/models'
 
-import { accountRequired, chooseCredential } from './choose'
-import { githubUserInstallationIds, refreshGithubToken } from './github'
+import { accountKeyOf } from './account-key'
+import { chooseCredential, withoutKeptForTriggers } from './choose'
+import { refreshGithubToken } from './github'
 import { isGoogleProvider, refreshGoogleToken, teamGoogleClient } from './google'
 import { refreshOAuth21Token } from './oauth21'
 import { resolveOAuth21ClientCredentials } from './oauth21-client-resolve'
@@ -26,7 +27,13 @@ import type { GoogleProvider } from './google'
 import type { MicrosoftProvider } from './microsoft'
 import type { PersonalCredential, PersonalCredentialProvider } from '@/models'
 
-export type PersonalToken = { token: string; expiresAt: Date | null; login: string }
+export type PersonalToken = {
+  token: string
+  expiresAt: Date | null
+  login: string
+  /** The account's key, for `handOut`. */
+  account: string
+}
 
 const refreshing = new Map<string, Promise<PersonalToken | null>>()
 
@@ -89,6 +96,7 @@ async function refresh(doc: PersonalCredential): Promise<PersonalToken | null> {
         token: open(latest.provider, latest.encryptedAccessToken),
         expiresAt: latest.accessTokenExpiresAt,
         login: latest.login,
+        account: accountKeyOf(latest),
       }
     }
     logError('personal_credential.refresh_failed', error, { provider: doc.provider })
@@ -117,7 +125,12 @@ async function refresh(doc: PersonalCredential): Promise<PersonalToken | null> {
     },
   )
 
-  return { token: tokens.accessToken, expiresAt: tokens.expiresAt, login: doc.login }
+  return {
+    token: tokens.accessToken,
+    expiresAt: tokens.expiresAt,
+    login: doc.login,
+    account: accountKeyOf(doc),
+  }
 }
 
 async function currentToken(doc: PersonalCredential): Promise<PersonalToken | null> {
@@ -128,6 +141,7 @@ async function currentToken(doc: PersonalCredential): Promise<PersonalToken | nu
       token: open(doc.provider, doc.encryptedAccessToken),
       expiresAt: doc.accessTokenExpiresAt,
       login: doc.login,
+      account: accountKeyOf(doc),
     }
   }
   const key = doc._id.toHexString()
@@ -136,50 +150,6 @@ async function currentToken(doc: PersonalCredential): Promise<PersonalToken | nu
   refreshing.set(key, inflight)
 
   return inflight
-}
-
-const installationAccess = new Map<string, number>()
-const INSTALLATION_ACCESS_TTL_MS = 10 * 60 * 1000
-
-/**
- * The sender's GitHub token, when they connected an account that can see this installation. The
- * installation picks the account: several that can see it, and none named, is a 409.
- */
-export async function personalGithubToken(
-  userId: string,
-  installationId: number,
-): Promise<PersonalToken | null> {
-  const docs = await personalCredentials().find({ userId, provider: 'github' }).toArray()
-  const reaching: { doc: PersonalCredential; current: PersonalToken }[] = []
-
-  for (const doc of docs) {
-    const current = await currentToken(doc)
-
-    if (current && (await seesInstallation(doc, current.token, installationId))) {
-      reaching.push({ doc, current })
-    }
-  }
-  if (reaching.length > 1) throw accountRequired(reaching.map(({ doc }) => doc))
-
-  return reaching[0]?.current ?? null
-}
-
-async function seesInstallation(
-  doc: PersonalCredential,
-  token: string,
-  installationId: number,
-): Promise<boolean> {
-  const key = `${doc._id.toHexString()}:${String(installationId)}`
-
-  if ((installationAccess.get(key) ?? 0) > Date.now()) return true
-  // A failed lookup fails the request: answering with the team identity would
-  // silently act as the App instead of the member.
-  const visible = await githubUserInstallationIds(token)
-
-  if (!visible.includes(installationId)) return false
-  installationAccess.set(key, Date.now() + INSTALLATION_ACCESS_TTL_MS)
-
-  return true
 }
 
 /**
@@ -203,39 +173,42 @@ export async function personalOwnToken(
  */
 export async function ownPersonalCredentialOptions(userId: string, teamId: string) {
   const docs = await personalCredentials()
-    .find({ userId }, { projection: { provider: 1, login: 1, teamId: 1, reconnectRequiredAt: 1 } })
+    .find(
+      { userId },
+      {
+        projection: {
+          provider: 1,
+          login: 1,
+          teamId: 1,
+          composioAccountId: 1,
+          reconnectRequiredAt: 1,
+          createdAt: 1,
+        },
+      },
+    )
     .toArray()
 
-  return docs
-    .filter(
-      (doc): doc is typeof doc & { provider: PersonalCredentialProvider } =>
-        doc.provider !== CUSTOM_MCP_PROVIDER &&
-        (doc.provider !== 'robinhood' || config.agent.robinhoodMcpEnabled) &&
-        (!doc.teamId || doc.teamId === teamId),
-    )
-    .map((doc) => ({
-      id: doc._id.toHexString(),
-      provider: doc.provider,
-      login: doc.login,
-      status: doc.reconnectRequiredAt ? ('reconnect_required' as const) : ('connected' as const),
-    }))
-}
+  const offered = docs.filter(
+    (doc): doc is typeof doc & { provider: PersonalCredentialProvider } =>
+      doc.provider !== CUSTOM_MCP_PROVIDER &&
+      (doc.provider !== 'robinhood' || config.agent.robinhoodMcpEnabled) &&
+      (!doc.teamId || doc.teamId === teamId),
+  )
 
-/** The sender's Linear token, when they connected the same workspace as this binding. */
-export async function personalLinearToken(
-  userId: string,
-  workspaceId: string,
-): Promise<PersonalToken | null> {
-  const docs = await personalCredentials().find({ userId, provider: 'linear' }).toArray()
-  const doc = docs.find((candidate) => candidate.workspaceId === workspaceId)
-
-  return doc ? currentToken(doc) : null
+  return withoutKeptForTriggers(offered).map((doc) => ({
+    id: doc._id.toHexString(),
+    provider: doc.provider,
+    login: doc.login,
+    status: doc.reconnectRequiredAt ? ('reconnect_required' as const) : ('connected' as const),
+    connectedAt: doc.createdAt,
+  }))
 }
 
 /**
  * The member's Google account for one call: the one named by `connectionId`, or the only one
  * connected through this team. Several and none named is an error that lists them: nothing is
- * picked for the caller, and only the member's own accounts are ever considered.
+ * picked for the caller, and only the member's own accounts are ever considered. A connection
+ * kept for a Trigger is used only when named.
  */
 export async function teamCredentialFor(
   userId: string,
@@ -244,17 +217,14 @@ export async function teamCredentialFor(
   connectionId?: string,
   viaComposio = false,
 ): Promise<PersonalCredential | null> {
-  // Composio runs only the accounts connected through it, so a direct account never counts there.
-  const docs = await personalCredentials()
-    .find({
-      userId,
-      provider,
-      teamId,
-      ...(viaComposio && { composioAccountId: { $exists: true } }),
-    })
-    .toArray()
+  const docs = await personalCredentials().find({ userId, provider, teamId }).toArray()
+  const usable = connectionId ? docs : withoutKeptForTriggers(docs)
 
-  return chooseCredential(docs, connectionId)
+  // Composio runs only the accounts connected through it, so a direct account never counts there.
+  return chooseCredential(
+    viaComposio ? usable.filter((doc) => doc.composioAccountId) : usable,
+    connectionId,
+  )
 }
 
 /** Returns the current (or freshly refreshed) access token for a stored PersonalCredential. */
@@ -283,7 +253,7 @@ export async function personalCredentialSubjectFor(
   provider: 'github' | 'linear',
   authorization: string | undefined,
   identity?: string,
-): Promise<{ userId: string } | null> {
+): Promise<{ userId: string; sessionId: string } | null> {
   const subject = personalCredentialSubject(authorization, identity)
   const sessionId = subject
     ? verifyPreviewMcpToken(authorization!.slice('Bearer '.length))?.sid
@@ -295,5 +265,5 @@ export async function personalCredentialSubjectFor(
 
   return conversation?.credentialAccess?.teamIdentity?.includes(provider)
     ? null
-    : { userId: subject }
+    : { userId: subject, sessionId }
 }

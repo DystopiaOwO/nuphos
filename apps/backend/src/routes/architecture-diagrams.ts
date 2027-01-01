@@ -7,11 +7,15 @@ import { parseObjectId } from '@/lib/objectid'
 import { zv } from '@/lib/validate'
 import { requireTeamRole } from '@/middleware/auth'
 import { architectureDiagrams } from '@/models'
+import { createRouter } from '@/routes/registry/router'
 
 import type { TeamAuthVariables } from '@/middleware/auth'
 import type { ArchitectureDiagram } from '@/models'
 
-export const architectureDiagramsRoutes = new Hono<{ Variables: TeamAuthVariables }>()
+const router = createRouter(
+  '/teams/:teamId/architecture-diagrams',
+  new Hono<{ Variables: TeamAuthVariables }>(),
+)
 
 // Optional fields use .nullish() (accept null AND undefined): the MongoDB driver
 // can persist an absent (undefined) field as null, so agent-written data that
@@ -57,6 +61,11 @@ const updateSchema = z
   })
   .strict()
 
+// The `updatedAt` the caller last read: a diagram saved since then is not
+// replaced. In the query so that an older backend ignores it, and optional so
+// that an older client can still save.
+const updateQuerySchema = z.object({ updatedAt: z.string().datetime().optional() })
+
 function serializeDiagram(doc: ArchitectureDiagram) {
   return {
     id: doc._id.toHexString(),
@@ -69,7 +78,7 @@ function serializeDiagram(doc: ArchitectureDiagram) {
   }
 }
 
-architectureDiagramsRoutes.get('/', async (c) => {
+router.handle('teams.architectureDiagrams.list', async (c) => {
   const teamId = parseObjectId(c.get('teamId'), 'teamId')
   const docs = await architectureDiagrams().find({ teamId }).sort({ updatedAt: -1 }).toArray()
 
@@ -84,8 +93,8 @@ architectureDiagramsRoutes.get('/', async (c) => {
   })
 })
 
-architectureDiagramsRoutes.post(
-  '/',
+router.handle(
+  'teams.architectureDiagrams.create',
   requireTeamRole('ADMINISTRATOR', 'EDITOR'),
   zv('json', createSchema),
   async (c) => {
@@ -108,7 +117,7 @@ architectureDiagramsRoutes.post(
   },
 )
 
-architectureDiagramsRoutes.get('/:diagramId', async (c) => {
+router.handle('teams.architectureDiagrams.get', async (c) => {
   const teamId = parseObjectId(c.get('teamId'), 'teamId')
   const diagramId = parseObjectId(c.req.param('diagramId'), 'diagramId')
   const doc = await architectureDiagrams().findOne({ _id: diagramId, teamId })
@@ -120,10 +129,11 @@ architectureDiagramsRoutes.get('/:diagramId', async (c) => {
   return c.json(serializeDiagram(doc))
 })
 
-architectureDiagramsRoutes.put(
-  '/:diagramId',
+router.handle(
+  'teams.architectureDiagrams.put',
   requireTeamRole('ADMINISTRATOR', 'EDITOR'),
   zv('json', updateSchema),
+  zv('query', updateQuerySchema),
   async (c) => {
     const teamId = parseObjectId(c.get('teamId'), 'teamId')
     const diagramId = parseObjectId(c.req.param('diagramId'), 'diagramId')
@@ -137,22 +147,28 @@ architectureDiagramsRoutes.put(
     if (input.nodes !== undefined) set.nodes = input.nodes as ArchitectureDiagram['nodes']
     if (input.views !== undefined) set.views = input.views as ArchitectureDiagram['views']
 
+    const { updatedAt } = c.req.valid('query')
+    const lock = updatedAt === undefined ? {} : { updatedAt: new Date(updatedAt) }
     const doc = await architectureDiagrams().findOneAndUpdate(
-      { _id: diagramId, teamId },
+      { _id: diagramId, teamId, ...lock },
       { $set: set },
       { returnDocument: 'after' },
     )
 
-    if (!doc) {
+    if (doc) return c.json(serializeDiagram(doc))
+    if (!(await architectureDiagrams().countDocuments({ _id: diagramId, teamId }, { limit: 1 }))) {
       throw new AppError(404, 'diagram_not_found', `Diagram ${c.req.param('diagramId')} not found`)
     }
-
-    return c.json(serializeDiagram(doc))
+    throw new AppError(
+      409,
+      'diagram_conflict',
+      'The diagram changed since you read it; GET it again and reapply your change',
+    )
   },
 )
 
-architectureDiagramsRoutes.delete(
-  '/:diagramId',
+router.handle(
+  'teams.architectureDiagrams.delete',
   requireTeamRole('ADMINISTRATOR', 'EDITOR'),
   async (c) => {
     const teamId = parseObjectId(c.get('teamId'), 'teamId')
@@ -166,3 +182,5 @@ architectureDiagramsRoutes.delete(
     return c.body(null, 204)
   },
 )
+
+export const architectureDiagramsRoutes = router.mount()

@@ -2,6 +2,7 @@ import { ipcRenderer } from 'electron'
 
 import type {
   BotImportSelection,
+  BotImportSource,
   BotImportStart,
   BotImportTarget,
   StarterBotOptions,
@@ -21,7 +22,8 @@ export const channelsApi = {
   agentListBotTemplates: () => ipcRenderer.invoke('agent:listBotTemplates'),
   agentApplyBotImport: (target: BotImportTarget, id: string, selection: BotImportSelection) =>
     ipcRenderer.invoke('agent:applyBotImport', target, id, selection),
-  agentSaveGrokExportSkill: () => ipcRenderer.invoke('agent:saveGrokExportSkill'),
+  agentSaveBotExportSkill: (source: BotImportSource) =>
+    ipcRenderer.invoke('agent:saveBotExportSkill', source),
   agentCreateChannel: (teamId: string, group?: boolean, title?: string) =>
     ipcRenderer.invoke('agent:createChannel', teamId, group, title),
   agentCreateBot: (
@@ -67,11 +69,19 @@ export const channelsApi = {
     ipcRenderer.invoke('agent:removeChannelAgent', channelId, teamId, agentSessionId),
   agentNotifyMention: (args: {
     messageId: string
+    byBot?: boolean
     title: string
     body: string
     sessionId: string
     teamId?: string
   }) => ipcRenderer.invoke('agent:notifyMention', args),
+  agentNotifyBotPost: (args: {
+    activitySeq: number
+    title: string
+    body: string
+    sessionId: string
+    teamId?: string
+  }) => ipcRenderer.invoke('agent:notifyBotPost', args),
   agentPostChannelMessage: (
     channelId: string,
     teamId: string,

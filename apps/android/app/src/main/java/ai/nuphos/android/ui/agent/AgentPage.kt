@@ -1,5 +1,10 @@
 package ai.nuphos.android.ui.agent
 
+import ai.nuphos.android.ui.components.NuphosTextButton
+import ai.nuphos.android.ui.components.NuphosPullBox
+import ai.nuphos.android.ui.components.NuphosFilledButton
+import ai.nuphos.android.ui.components.NuphosFormField
+import ai.nuphos.android.ui.components.NuphosSpinner
 import ai.nuphos.android.ui.components.NuphosAlertDialog
 import ai.nuphos.android.ui.components.NuphosDialogButton
 import ai.nuphos.android.R
@@ -7,11 +12,11 @@ import ai.nuphos.android.ui.components.PageEmptyState
 import ai.nuphos.android.ui.theme.IosText
 import ai.nuphos.android.ui.theme.LocalMuted
 import ai.nuphos.android.ui.theme.NuphosRadius
+import ai.nuphos.android.ui.theme.isLargeText
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -22,13 +27,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.saveable.rememberSaveable
 import ai.nuphos.android.session.ConversationNesting
 import ai.nuphos.android.session.ArchivedList
@@ -62,14 +67,10 @@ import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material.icons.outlined.PersonRemove
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.WifiOff
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import ai.nuphos.android.ui.components.RuntimeMark
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
@@ -91,7 +92,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavHostController
 import ai.nuphos.android.model.AgentConversation
-import ai.nuphos.android.model.HistoryTime
 import ai.nuphos.android.session.HistoryStatus
 import ai.nuphos.android.session.RuntimeObservation
 import ai.nuphos.android.session.AgentStore
@@ -191,10 +191,8 @@ fun AgentPage(
     val showInitialLoading = store.phase == AgentStore.Phase.Loading || store.phase == AgentStore.Phase.Idle
     // When page 1 contains only hidden Bots/Bot-dispatched threads (#6551), keep loading pages while
     // `hasMore` is true so human Tasks on later pages are not hidden behind a false empty state.
-    var autoLoadAttemptedCount by remember(store, team?.id, revision) { mutableStateOf<Int?>(null) }
-    LaunchedEffect(store.isRefreshing) {
-        if (store.isRefreshing) autoLoadAttemptedCount = null
-    }
+    // An attempt only counts for the list it was made on: a reload starts that list again.
+    var autoLoadAttemptedCount by remember(store, team?.id, revision, store.loadGeneration) { mutableStateOf<Int?>(null) }
     val needsMoreForEmptyList =
         store.phase == AgentStore.Phase.Loaded &&
             listedConversations.isEmpty() &&
@@ -202,9 +200,9 @@ fun AgentPage(
     val autoLoadingMore =
         needsMoreForEmptyList &&
             !store.isRefreshing &&
-            (store.isLoadingMore || autoLoadAttemptedCount != store.conversations.size)
-    LaunchedEffect(store, team?.id, revision, needsMoreForEmptyList, store.isRefreshing, store.conversations.size) {
-        if (needsMoreForEmptyList && !store.isRefreshing && autoLoadAttemptedCount != store.conversations.size) {
+            (store.isReloading || store.isLoadingMore || autoLoadAttemptedCount != store.conversations.size)
+    LaunchedEffect(store, team?.id, revision, store.loadGeneration, needsMoreForEmptyList, store.isRefreshing, store.isReloading, store.conversations.size) {
+        if (needsMoreForEmptyList && !store.isRefreshing && !store.isReloading && autoLoadAttemptedCount != store.conversations.size) {
             autoLoadAttemptedCount = store.conversations.size
             store.loadMore()
         }
@@ -220,21 +218,27 @@ fun AgentPage(
         )
     }
     LaunchedEffect(tree.rows.map { Triple(it.conversation.sessionId, it.depth, it.section) }) { rowInteractions.dismiss() }
-    LaunchedEffect(listState, store.hasMore, listedConversations) {
+    // The collector outlives the composition that started it until the next one is applied, and the list can
+    // be measured in between. Judge the flag and the list from the same composition (#9076).
+    val hasMore = store.hasMore
+    LaunchedEffect(listState, hasMore, listedConversations) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.key } }
             .collect { keys ->
                 // Source tail IDs may be folded or move in tree order; the explicit footer remains available.
-                if (store.hasMore && shouldLoadMore(keys, listedConversations.map { it.sessionId })) {
+                if (hasMore && shouldLoadMore(keys, listedConversations.map { it.sessionId })) {
                     store.loadMore()
                 }
             }
     }
 
+    val chrome = LocalNuphosChromeInsets.current
     Column(Modifier.fillMaxSize().dismissRowActionsOnOutsidePress(rowInteractions)) {
-        if (store.phase == AgentStore.Phase.Loaded && store.phaseError != null) {
-            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        val refreshFailed = store.phase == AgentStore.Phase.Loaded && store.phaseError != null
+        if (refreshFailed) {
+            // Home's floating top bar is drawn over the page, so the row starts below it.
+            Row(Modifier.padding(start = 16.dp, end = 16.dp, top = chrome.calculateTopPadding()), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.agent_refresh_failed), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                Button(onClick = { scope.launch { store.reload() } }) { Text(stringResource(R.string.agent_retry_history)) }
+                NuphosFilledButton(onClick = { scope.launch { store.reload() } }) { Text(stringResource(R.string.agent_retry_history)) }
             }
         }
         val showsArchived = ArchivedList.showsEntry(store.archived, store.archivedFailed)
@@ -248,7 +252,9 @@ fun AgentPage(
         // opens (and on resume) runs quietly, so the page does not open on a refresh animation.
         var pulled by remember(store) { mutableStateOf(false) }
         LaunchedEffect(store.isRefreshing) { if (!store.isRefreshing) pulled = false }
-        PullToRefreshBox(
+        // Below the row, the list and its spinner start right under it: the row already took the bar's height.
+        CompositionLocalProvider(LocalNuphosChromeInsets provides if (refreshFailed) PaddingValues(bottom = chrome.calculateBottomPadding()) else chrome) {
+        NuphosPullBox(
             isRefreshing = pulled && store.isRefreshing && !showInitialLoading,
             onRefresh = { store.refresh(); pulled = store.isRefreshing },
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("chat-history-refresh"),
@@ -257,7 +263,7 @@ fun AgentPage(
                 showInitialLoading || autoLoadingMore -> {
                     RefreshableHistoryState {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = LocalMuted.current)
+                            NuphosSpinner(Modifier.size(24.dp), color = LocalMuted.current)
                             Text(
                                 stringResource(R.string.loading_chats),
                                 style = IosText.subheadline,
@@ -290,7 +296,7 @@ fun AgentPage(
                                     textAlign = TextAlign.Center,
                                 )
                             }
-                            Button(
+                            NuphosFilledButton(
                                 onClick = { scope.launch { store.reload() } },
                                 modifier = Modifier.padding(top = 4.dp).heightIn(min = 48.dp),
                                 shape = NuphosRadius.button,
@@ -313,7 +319,7 @@ fun AgentPage(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            TextButton(
+                            NuphosTextButton(
                                 onClick = {
                                     autoLoadAttemptedCount = null
                                     scope.launch { store.loadMore() }
@@ -344,7 +350,6 @@ fun AgentPage(
                     }
                 }
                 else -> {
-                    val needsInput = stringResource(R.string.agent_needs_your_input)
                     LazyColumn(
                         modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).testTag("tasks-list"),
                         state = listState,
@@ -356,25 +361,12 @@ fun AgentPage(
                                 foldedIds = if (row.conversation.sessionId in foldedIds) foldedIds - row.conversation.sessionId else foldedIds + row.conversation.sessionId
                                 store.saveFoldedThreadIds(account, team?.id, foldedIds.toSet())
                             }
-                            // Tasks that need the viewer sit above this line, as on Desktop and iOS.
-                            if (row.divider) {
-                                HorizontalDivider(
-                                    Modifier.padding(
-                                        start = TreeGeometry.GUTTER.dp,
-                                        end = TreeGeometry.TRAILING_INSET.dp,
-                                        top = 8.dp,
-                                        bottom = 8.dp,
-                                    ).testTag("tasks-attention-divider"),
-                                    thickness = 1.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant,
-                                )
-                            }
                             if (row.conversation.isProject) {
                                 ProjectRow(row, toggle)
                             } else {
                                 val clock = maxOf(statusClock, RuntimeObservation.now())
                                 val shownStatus = ConversationNesting.status(row) { store.historyObservation(it)?.label(clock) }
-                                val ownStatus = if (row.conversation.isWaiting) needsInput else store.historyObservation(row.conversation)?.label(clock)
+                                val ownStatus = if (row.conversation.isWaiting) HistoryStatus.Indicator.Waiting else store.historyObservation(row.conversation)?.label(clock)
                                 ConversationTreeRow(
                                     row = row,
                                     status = shownStatus,
@@ -402,7 +394,7 @@ fun AgentPage(
                         }
                         if (store.hasMore) {
                             item(key = "history:more") {
-                                TextButton(onClick = { scope.launch { store.loadMore() } }, modifier = Modifier.fillMaxWidth()) {
+                                NuphosTextButton(onClick = { scope.launch { store.loadMore() } }, modifier = Modifier.fillMaxWidth()) {
                                     Text(stringResource(R.string.agent_load_more_tasks))
                                 }
                             }
@@ -412,6 +404,7 @@ fun AgentPage(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -430,7 +423,7 @@ private fun RefreshableHistoryState(content: @Composable () -> Unit) {
 @Composable
 internal fun ConversationTreeRow(
     row: ConversationNesting.Row,
-    status: String?,
+    status: HistoryStatus.Indicator?,
     onToggle: () -> Unit,
     onClick: () -> Unit,
     onUnlink: (() -> Unit)? = null,
@@ -443,7 +436,7 @@ internal fun ConversationTreeRow(
     actionBusy: Boolean = false,
     onRename: (() -> Unit)? = null,
     onSetBot: (() -> Unit)? = null,
-    ownStatus: String? = status,
+    ownStatus: HistoryStatus.Indicator? = status,
 ) {
     val depth = row.depth.coerceAtMost(4)
     val levelDescription = stringResource(R.string.agent_sub_agent_level, row.depth)
@@ -487,8 +480,8 @@ internal fun ProjectRow(row: ConversationNesting.Row, onToggle: () -> Unit) {
             .clickable(onClick = onToggle)
             .semantics { stateDescription = foldState }
             .testTag("task-project:${row.conversation.sessionId}")
-            .heightIn(min = 44.dp)
-            .padding(top = 8.dp, bottom = 8.dp, end = TreeGeometry.TRAILING_INSET.dp),
+            .heightIn(min = TreeGeometry.ROW_HEIGHT.dp)
+            .padding(end = TreeGeometry.TRAILING_INSET.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // The folder takes a Task's runtime mark place, so the tree line runs from its centre.
@@ -515,32 +508,15 @@ internal fun ProjectRow(row: ConversationNesting.Row, onToggle: () -> Unit) {
 
 /** The list's geometry, matching iOS `ListRowMetrics` and `ThreadTree`: a line runs through the centre of each level's mark. */
 internal object TreeGeometry {
-    /** iOS `ListRowMetrics.gutter`: state column at the leading edge before the runtime mark. */
-    const val GUTTER = 26
-    /** iOS `ListRowMetrics.avatar`: circular runtime tile. */
-    const val MARK = 45
-    /** iOS `ConversationRow.swift` `RuntimeMark` size inside the tile. */
-    const val RUNTIME_LOGO = 22
-    /** iOS `ListRow` `HStack(spacing: 13)` between avatar and text column. */
-    const val AVATAR_TEXT_SPACING = 13
-    /** iOS `ListRow` vertical row padding. */
-    const val ROW_TOP = 12f
-    const val ROW_BOTTOM = 14.5f
-    /** iOS `ListRowMetrics.dot()` diameter. */
-    const val STATUS_DOT = 10.7f
-    /** A project's folder icon size, centred in the mark's place. */
+    const val GUTTER = 16
+    const val MARK = 18
+    const val AVATAR_TEXT_SPACING = 10
+    const val ROW_HEIGHT = 56
+    const val STATUS_DOT = 7f
     const val FOLDER = 16
-    /** iOS `ThreadTree.indent`: nested row indent per level. */
-    const val INDENT = 32
-    /** iOS `ThreadTree.corner`: rounded curve radius for branch turns. */
+    const val INDENT = 20
     const val CORNER = 6f
-    /** iOS `AgentPage.swift` trailing inset. */
     const val TRAILING_INSET = 16
-    /** iOS `AgentPage.swift` sub-thread pill metrics. */
-    const val THREAD_PILL_HEIGHT = 24
-    const val THREAD_PILL_HORIZONTAL_PADDING = 8
-    const val THREAD_PILL_SPACING = 3
-    const val THREAD_PILL_CHEVRON = 12
     fun x(level: Int): Float = GUTTER + level * INDENT + MARK / 2f
 }
 
@@ -590,7 +566,7 @@ internal fun Modifier.treeLines(
 @Composable
 internal fun ConversationRow(
     conversation: AgentConversation,
-    status: String?,
+    status: HistoryStatus.Indicator?,
     threads: Int = 0,
     folded: Boolean = false,
     onToggle: () -> Unit = {},
@@ -606,7 +582,7 @@ internal fun ConversationRow(
     onRename: (() -> Unit)? = null,
     onSetBot: (() -> Unit)? = null,
     depth: Int = 0,
-    ownStatus: String? = status,
+    ownStatus: HistoryStatus.Indicator? = status,
     treeRow: ConversationNesting.Row? = null,
 ) {
     val rename = stringResource(R.string.agent_rename)
@@ -627,17 +603,16 @@ internal fun ConversationRow(
     }
     val heading = MaterialTheme.colorScheme.onSurface
     val muted = LocalMuted.current
-    val stamp = heading.copy(alpha = 0.28f)
     val surfaceColor = MaterialTheme.colorScheme.surface
     val rowBackground = if (selected) muted.copy(alpha = 0.12f).compositeOver(surfaceColor) else surfaceColor
     val needsInput = stringResource(R.string.agent_needs_your_input)
     val runningLabel = stringResource(R.string.convtext_status_running)
     val pausedLabel = stringResource(R.string.convtext_status_paused)
-    val backgroundLabel = stringResource(R.string.convtext_status_background_tools)
     val backgroundDesc = stringResource(R.string.agent_background_task_running)
     val unreadDesc = stringResource(R.string.agent_unread_reply)
-    val shownStatus = status ?: if (conversation.isWaiting) needsInput else null
-    val detailStatus = ownStatus?.takeUnless { it == "Unread" } ?: if (conversation.isWaiting) needsInput else null
+    val shownStatus = status ?: if (conversation.isWaiting) HistoryStatus.Indicator.Waiting else null
+    val detailStatus = (ownStatus?.takeUnless { it == HistoryStatus.Indicator.Unread } ?: if (conversation.isWaiting) HistoryStatus.Indicator.Waiting else null)
+        ?.words?.let { stringResource(it) }
     ConversationRowActions(conversation.sessionId, actions, interactions, onClick) { surface, _ ->
         Row(
             Modifier
@@ -645,165 +620,101 @@ internal fun ConversationRow(
                 .then(surface)
                 .background(rowBackground)
                 .then(if (treeRow != null) Modifier.treeLines(treeRow, muted.copy(alpha = 0.4f)) else Modifier)
-                // The chevron's glyph ends 16dp from the edge, matching iOS and Bots rows.
-                .padding(top = TreeGeometry.ROW_TOP.dp, bottom = TreeGeometry.ROW_BOTTOM.dp, end = 9.dp),
+                .heightIn(min = TreeGeometry.ROW_HEIGHT.dp)
+                .padding(
+                    start = (TreeGeometry.GUTTER + depth.coerceAtMost(4) * TreeGeometry.INDENT).dp,
+                    end = TreeGeometry.TRAILING_INSET.dp,
+                    top = 4.dp,
+                    bottom = 4.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(TreeGeometry.AVATAR_TEXT_SPACING.dp),
         ) {
-            // As on iOS `ListRowMetrics.gutter`: 26dp state column at the leading edge, plain ink dots (no amber/red per #6459).
             Box(
-                Modifier.width(TreeGeometry.GUTTER.dp).testTag("task-gutter:${conversation.sessionId}"),
-                contentAlignment = Alignment.Center,
-            ) {
-                when {
-                    shownStatus == needsInput -> {
-                        Box(
-                            Modifier
-                                .size(TreeGeometry.STATUS_DOT.dp)
-                                .clip(CircleShape)
-                                .background(heading)
-                                .semantics { stateDescription = needsInput }
-                                .testTag("task-dot:${conversation.sessionId}"),
-                        )
-                    }
-                    shownStatus == runningLabel -> {
-                        CircularProgressIndicator(
-                            Modifier.size(12.dp).semantics { stateDescription = runningLabel },
-                            strokeWidth = 1.5.dp,
-                            color = muted,
-                        )
-                    }
-                    shownStatus == pausedLabel -> {
-                        Icon(
-                            painterResource(R.drawable.task_circle_alert),
-                            contentDescription = null,
-                            tint = muted,
-                            modifier = Modifier
-                                .size(14.dp)
-                                .semantics { stateDescription = pausedLabel }
-                                .testTag("task-paused:${conversation.sessionId}"),
-                        )
-                    }
-                    shownStatus == backgroundLabel -> {
-                        Box(
-                            Modifier
-                                .size(TreeGeometry.STATUS_DOT.dp)
-                                .clip(CircleShape)
-                                .background(heading)
-                                .semantics { stateDescription = backgroundDesc }
-                                .testTag("task-dot:${conversation.sessionId}"),
-                        )
-                    }
-                    shownStatus == "Unread" || HistoryStatus.unread(conversation) -> {
-                        Box(
-                            Modifier
-                                .size(TreeGeometry.STATUS_DOT.dp)
-                                .clip(CircleShape)
-                                .background(heading)
-                                .semantics { stateDescription = unreadDesc }
-                                .testTag("task-dot:${conversation.sessionId}"),
-                        )
-                    }
-                }
-            }
-            // A thread indents after the gutter, so every state stays at the list's edge, as on iOS.
-            if (depth > 0) Spacer(Modifier.width((depth * TreeGeometry.INDENT).dp))
-            Box(
-                Modifier
-                    .size(TreeGeometry.MARK.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                Modifier.size(TreeGeometry.MARK.dp)
                     .alpha(if (conversation.owner?.deactivated == true) 0.5f else 1f)
+                    .semantics { contentDescription = meta(conversation, detailStatus) }
                     .testTag("task-avatar:${conversation.sessionId}"),
                 contentAlignment = Alignment.Center,
             ) {
-                RuntimeMark(conversation.agentRuntime, TreeGeometry.RUNTIME_LOGO.dp)
+                RuntimeMark(conversation.agentRuntime, TreeGeometry.MARK.dp)
             }
-            Spacer(Modifier.width(TreeGeometry.AVATAR_TEXT_SPACING.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        conversation.displayTitle,
-                        Modifier.weight(1f).testTag("task-title:${conversation.sessionId}"),
-                        style = IosText.headline,
-                        color = heading,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        HistoryTime.stamp(conversation.lastActiveAt),
-                        Modifier.testTag("task-stamp:${conversation.sessionId}"),
-                        style = IosText.footnote.copy(fontFeatureSettings = "tnum"),
-                        color = stamp,
-                        maxLines = 1,
-                    )
-                    // Shares the title line with the stamp, 11.2dp apart as on iOS (icon box adds 7dp).
-                    Box(Modifier.padding(start = 4.dp).size(20.dp), contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp).testTag("task-chevron:${conversation.sessionId}"),
-                            tint = stamp,
-                        )
-                    }
-                }
+            Text(
+                conversation.displayTitle,
+                Modifier.weight(1f).testTag("task-title:${conversation.sessionId}"),
+                style = IosText.callout,
+                fontWeight = FontWeight.Medium,
+                color = heading,
+                maxLines = if (isLargeText) Int.MAX_VALUE else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            when {
+                shownStatus == HistoryStatus.Indicator.Waiting -> Icon(
+                    painterResource(R.drawable.task_circle_help),
+                    contentDescription = needsInput,
+                    tint = heading,
+                    modifier = Modifier.size(15.dp).testTag("task-waiting:${conversation.sessionId}"),
+                )
+                shownStatus == HistoryStatus.Indicator.Running -> NuphosSpinner(
+                    Modifier.size(14.dp).semantics { stateDescription = runningLabel },
+                    color = heading,
+                )
+                shownStatus == HistoryStatus.Indicator.Paused -> Icon(
+                    painterResource(R.drawable.task_circle_alert),
+                    contentDescription = pausedLabel,
+                    tint = muted,
+                    modifier = Modifier.size(14.dp).testTag("task-paused:${conversation.sessionId}"),
+                )
+                shownStatus == HistoryStatus.Indicator.Background -> Icon(
+                    painterResource(R.drawable.task_no_project),
+                    contentDescription = backgroundDesc,
+                    tint = muted,
+                    modifier = Modifier.size(13.dp),
+                )
+                shownStatus == HistoryStatus.Indicator.Unread || HistoryStatus.unread(conversation) -> Box(
+                    Modifier.size(TreeGeometry.STATUS_DOT.dp)
+                        .clip(CircleShape)
+                        .background(heading)
+                        .semantics { stateDescription = unreadDesc }
+                        .testTag("task-dot:${conversation.sessionId}"),
+                )
+            }
+            if (threads > 0) {
+                val foldState = stringResource(if (folded) R.string.agent_collapsed else R.string.agent_expanded)
+                val description = pluralStringResource(
+                    if (folded) R.plurals.agent_show_sub_agents else R.plurals.agent_hide_sub_agents,
+                    threads,
+                    threads,
+                )
                 Row(
-                    Modifier.fillMaxWidth().padding(end = 7.dp),
+                    Modifier.clickable(role = Role.Button, onClick = onToggle)
+                        .widthIn(min = 48.dp).heightIn(min = 48.dp)
+                        .semantics { stateDescription = foldState }
+                        .testTag("task-threads:${conversation.sessionId}"),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                 ) {
                     Text(
-                        meta(conversation, detailStatus),
-                        Modifier.weight(1f).testTag("task-meta:${conversation.sessionId}"),
-                        style = IosText.subheadline,
-                        color = heading.copy(alpha = 0.52f),
-                        maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.3f) Int.MAX_VALUE else 1,
-                        overflow = TextOverflow.Ellipsis,
+                        "$threads",
+                        style = IosText.footnote.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                        color = muted,
+                        maxLines = 1,
                     )
-                    if (threads > 0) {
-                        val foldState = stringResource(if (folded) R.string.agent_collapsed else R.string.agent_expanded)
-                        val pillDescription = pluralStringResource(
-                            if (folded) R.plurals.agent_show_sub_agents else R.plurals.agent_hide_sub_agents,
-                            threads,
-                            threads,
-                        )
-                        // Drawn at 24dp height inside the single-line detail height without inflating row pitch.
-                        Box(Modifier.height(20.dp).wrapContentHeight(unbounded = true)) {
-                            Row(
-                                Modifier
-                                    .height(TreeGeometry.THREAD_PILL_HEIGHT.dp)
-                                    .clip(CircleShape)
-                                    .background(muted.copy(alpha = 0.12f))
-                                    .clickable(role = Role.Button, onClick = onToggle)
-                                    .padding(horizontal = TreeGeometry.THREAD_PILL_HORIZONTAL_PADDING.dp)
-                                    .semantics { stateDescription = foldState }
-                                    .testTag("task-threads:${conversation.sessionId}"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(TreeGeometry.THREAD_PILL_SPACING.dp),
-                            ) {
-                                Text(
-                                    "$threads",
-                                    style = IosText.footnote.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
-                                    color = muted,
-                                    maxLines = 1,
-                                )
-                                Icon(
-                                    painterResource(if (folded) R.drawable.home_toolbar_chevron_down else R.drawable.task_chevron_up),
-                                    contentDescription = pillDescription,
-                                    tint = muted,
-                                    modifier = Modifier.size(TreeGeometry.THREAD_PILL_CHEVRON.dp),
-                                )
-                            }
-                        }
-                    }
-                    if (conversation.isArchived) {
-                        Icon(
-                            Icons.Outlined.Archive,
-                            contentDescription = stringResource(R.string.agent_archived),
-                            tint = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                    Icon(
+                        painterResource(if (folded) R.drawable.home_toolbar_chevron_down else R.drawable.task_chevron_up),
+                        contentDescription = description,
+                        tint = muted,
+                        modifier = Modifier.size(14.dp),
+                    )
                 }
+            }
+            if (conversation.isArchived) {
+                Icon(
+                    Icons.Outlined.Archive,
+                    contentDescription = stringResource(R.string.agent_archived),
+                    tint = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
     }
@@ -837,7 +748,7 @@ internal fun RenameConversationDialog(store: AgentStore, target: AgentConversati
     NuphosAlertDialog(onDismissRequest = { if (!busy) { onClose(); store.clearRowActionError() } },
         title = { Text(stringResource(if (target.isBot) R.string.agent_rename_bot else R.string.agent_rename_task)) },
         text = { Column {
-            OutlinedTextField(value = title, onValueChange = { title = it }, singleLine = true,
+            NuphosFormField(value = title, onValueChange = { title = it }, singleLine = true,
                 enabled = !busy, label = { Text(stringResource(R.string.agent_title)) }, isError = ai.nuphos.android.data.ConversationActions.validTitle(title) == null,
                 modifier = Modifier.testTag("rename-field"))
             store.rowActionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -892,7 +803,7 @@ fun EmptyState(
         Text(title, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
         Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
         if (action != null && onAction != null) {
-            Button(onClick = onAction, modifier = Modifier.padding(top = 16.dp)) { Text(action) }
+            NuphosFilledButton(onClick = onAction, modifier = Modifier.padding(top = 16.dp)) { Text(action) }
         }
         footer?.invoke()
     }
@@ -961,7 +872,7 @@ fun NewTaskComposer(
 
     // The notice opens the picker itself, since the chip it refers to
     // sits in the composer at the bottom of the page.
-    if (selection?.reselectionRequired == true) TextButton(onClick = { setupVisible = true }, enabled = setup != null && auth.aiAllowed, modifier = Modifier.padding(horizontal = 4.dp)) {
+    if (selection?.reselectionRequired == true) NuphosTextButton(onClick = { setupVisible = true }, enabled = setup != null && auth.aiAllowed, modifier = Modifier.padding(horizontal = 4.dp)) {
         Text(stringResource(R.string.agent_select_runtime_before_start))
     }
     val draftAuth = ai.nuphos.android.ui.LocalAuthSession.current

@@ -1,4 +1,5 @@
 import { receiveAgentAvatars } from '../lib/agentAvatarChoices.ts'
+import type { BotImportSource } from './bot-import-types'
 
 export const channelsApi = {
   agentGetBotImportStatus: (...args: Parameters<typeof window.api.agentGetBotImportStatus>) =>
@@ -10,7 +11,7 @@ export const channelsApi = {
   agentListBotTemplates: () => window.api.agentListBotTemplates(),
   agentApplyBotImport: (...args: Parameters<typeof window.api.agentApplyBotImport>) =>
     window.api.agentApplyBotImport(...args),
-  agentSaveGrokExportSkill: () => window.api.agentSaveGrokExportSkill(),
+  agentSaveBotExportSkill: (source: BotImportSource) => window.api.agentSaveBotExportSkill(source),
   agentCreateChannel: (teamId: string, group?: boolean, title?: string) =>
     window.api.agentCreateChannel(teamId, group, title),
   agentCreateBot: (teamId: string, bot?: Parameters<typeof window.api.agentCreateBot>[1]) =>
@@ -30,6 +31,8 @@ export const channelsApi = {
   agentListChannelMentions: (teamId: string) => window.api.agentListChannelMentions(teamId),
   agentNotifyMention: (args: Parameters<typeof window.api.agentNotifyMention>[0]) =>
     window.api.agentNotifyMention(args),
+  agentNotifyBotPost: (args: Parameters<typeof window.api.agentNotifyBotPost>[0]) =>
+    window.api.agentNotifyBotPost(args),
   // A chat's agents carry their faces for every member, so a teammate's Bot posts with its own.
   agentListChannelAgents: async (channelId: string, teamId: string) => {
     const requestedAt = Date.now()

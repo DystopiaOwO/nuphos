@@ -6,6 +6,7 @@ import { renewHeldSessions } from './session-holder'
 import { observeSession, reattachAfterTransportLoss, untilOnline } from './session-reattach'
 
 import type { OpenAbSessionUpdate } from './openab-acp-client'
+import type { SessionConfigOption } from './session-config-options'
 import type { TeamPreviewClient, TeamSession } from './team-openab-runtime'
 
 import { localRuntimeUrl } from '@/lib/agent/devices/local-runtime/address'
@@ -13,7 +14,7 @@ import { tunnelBus } from '@/lib/agent/devices/local-runtime/bus'
 import { runtimePresenceStore } from '@/lib/agent/devices/local-runtime/presence'
 import { holderChannel } from '@/lib/agent/devices/local-runtime/protocol'
 import { drainAgentProducers } from '@/lib/agent/producer-drain'
-import { runtimeRestarted } from '@/lib/agent/undelivered-send'
+import { LOST_TURN, lostTurn } from '@/lib/agent/lost-turn'
 import * as lifecycle from '@/lib/lifecycle'
 import { replicaId } from '@/lib/redis'
 import { useAgentDb } from '@/lib/test/doubles/agent-db'
@@ -24,7 +25,12 @@ const endpoint = {
   authKey: 'fixture',
   provider: 'claude-code' as const,
 }
-let attachment: { openabSessionId: string; runtimeUrl: string; forceNew?: boolean } | null
+let attachment: {
+  openabSessionId: string
+  runtimeUrl: string
+  forceNew?: boolean
+  sessionConfig?: SessionConfigOption[]
+} | null
 
 let attachmentError: Error | null = null
 let attachmentErrorOnce = false
@@ -420,6 +426,27 @@ test('a reattach onto a live inner agent leaves nothing to report', async () => 
   expect(workLost).toBeNull()
 })
 
+// A model picked after the last reply is in the database only: the agent has not
+// recorded it, and this session still holds the settings of that reply.
+test('a reattach sends the model stored now, not the one of the last turn', async () => {
+  const replacement = fakeClient('replacement')
+
+  acquire = spyOn(registry, 'acquire').mockResolvedValue(replacement)
+  session.runtime = { defaults: { model: 'last-turn' } }
+  attachment!.sessionConfig = [
+    {
+      id: 'model',
+      kind: 'model',
+      name: 'Model',
+      currentValue: 'picked-since',
+      options: [{ value: 'picked-since', name: 'Picked since' }],
+    },
+  ]
+
+  expect(await reattachAfterTransportLoss(session, session.client, [0], instant)).toBe(true)
+  expect(replacement.loads[0]?.[4]).toEqual({ defaults: { model: 'picked-since' } })
+})
+
 test('a runtime that stays unreachable is reported as lost contact, not certain death', async () => {
   // The runtime pod was replaced; every retry fails to connect. Nothing here
   // ever reaches a resume, so the in-memory mark is never set — and the pod
@@ -441,7 +468,7 @@ test('a turn whose reattach gives up counts as cut off', async () => {
   session.reattached = reattachAfterTransportLoss(session, session.client, [0, 0], instant)
 
   try {
-    expect(await runtimeRestarted({ teamId: 'team', targetSessionId: 'conv' })).toBe(true)
+    expect(await lostTurn({ teamId: 'team', targetSessionId: 'conv' })).toBe(LOST_TURN)
   } finally {
     warn.mockRestore()
   }
@@ -452,7 +479,7 @@ test('a turn whose session another holder took is not counted as cut off', async
   attachment = { openabSessionId: 'sess-2', runtimeUrl: endpoint.url }
   session.reattached = reattachAfterTransportLoss(session, session.client, [0], instant)
 
-  expect(await runtimeRestarted({ teamId: 'team', targetSessionId: 'conv' })).toBe(false)
+  expect(await lostTurn({ teamId: 'team', targetSessionId: 'conv' })).toBeUndefined()
 })
 
 test('a blip the next attempt recovers from reports nothing', async () => {

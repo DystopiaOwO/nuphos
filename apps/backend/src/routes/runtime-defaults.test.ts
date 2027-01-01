@@ -5,7 +5,7 @@ import { AppError } from '@/lib/errors'
 import { useModels } from '@/lib/test/doubles/models'
 import { runtimeDefaultsRoutes } from '@/routes/runtime-defaults'
 
-import type { TeamAuthVariables } from '@/middleware/auth'
+import type { TeamAuthVariables, VerifiedTeamId } from '@/middleware/auth'
 
 const saved = new Map<string, { model?: string; effort?: string; fast?: string }>()
 let role: TeamAuthVariables['teamRole'] = 'ADMINISTRATOR'
@@ -38,7 +38,7 @@ const TEAM = '650000000000000000000001'
 const app = new Hono<{ Variables: TeamAuthVariables }>()
 
 app.use('*', async (c, next) => {
-  c.set('teamId', TEAM)
+  c.set('teamId', TEAM as VerifiedTeamId)
   c.set('userId', 'user-1')
   c.set('teamRole', role)
   await next()

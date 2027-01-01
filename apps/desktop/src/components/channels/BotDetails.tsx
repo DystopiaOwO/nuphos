@@ -12,16 +12,13 @@ import {
 } from '../../lib/botDetailsPanel'
 import { useChatSummaryDocked } from '../../lib/chatSummaryPanel'
 import { botGuestChatsQuery } from '../../lib/query/team'
-import { selectInboxQuestion } from '../../views/inbox/inboxSelection'
 import { EditableConversationTitle } from '../agent/panel/ConversationTitleEditor'
 import { useBypassControl } from '../agent/panel/sessionBypass'
 import { sessionDesktopsOf } from '../agent/panel/shells'
 import { ChatSummaryPanel } from '../agent/summary/ChatSummaryPanel'
 import { useNoRoomBeside } from '../agent/summary/summaryPlacement'
 import { useChatSummaryShortcut } from '../agent/summary/useChatSummaryShortcut'
-import { useSessionInputRequests } from '../agent/summary/useSessionInputRequests'
 import { useAgentSessions } from '../sidebar/agentSessions'
-import { setSidebarMode } from '../sidebar/sidebarModeStore'
 import { Kbd } from '../ui/kbd'
 import { Tooltip } from '../ui/tooltip'
 
@@ -178,7 +175,8 @@ export function BotDetailsPanel({
   onOpenTask?: (sessionId: string) => void
   onEdited: () => void
   onOpenSession: (sessionId: string) => void
-  onOpenLink?: (href: string) => void
+  /** Opens a Nuphos link; `beside` puts it in a pane next to the chat. */
+  onOpenLink?: (href: string, beside?: boolean) => void
   /** Starts this message to the Bot in the chat's composer. */
   onEditTrigger?: (message: string) => void
   /** The Bot's selection, for its Access section; undefined until it loads. */
@@ -189,7 +187,6 @@ export function BotDetailsPanel({
   const frameRef = useRef<HTMLSpanElement>(null)
   const narrow = useNoRoomBeside(frameRef, useChatSummaryDocked(usePaneId()))
   const bypassControl = useBypassControl(readable ? bot : undefined)
-  const inputQueue = useSessionInputRequests(bot, teamId)
   const { data: guestChats } = useQuery({ ...botGuestChatsQuery(teamId, bot), enabled: owned })
   // The sidebar's row of the Bot stands in until the chat loads.
   const listed = useAgentSessions(teamId).data?.find((row) => row.sessionId === bot)
@@ -234,16 +231,6 @@ export function BotDetailsPanel({
         onOpenLink={(url) => onOpenLink?.(url)}
         onOpenSession={onOpenSession}
         onOpenRequest={(sessionId) => onOpenSession(sessionId)}
-        // A Bot's questions, its own and its Tasks', are answered in the Inbox, open on the one picked.
-        onSelectRequest={(request) => {
-          // As the Inbox tab and then the question would: the sidebar shows the Inbox list too.
-          setSidebarMode(teamId, 2)
-          selectInboxQuestion(teamId, request.inputRequest.id)
-          onOpenLink?.(`/teams/${teamId}/inbox`)
-        }}
-        requests={inputQueue.requests}
-        requestsLoaded={inputQueue.loaded}
-        requestsFailed={inputQueue.failed}
         teammates={
           owned && guestChats?.length ? (
             <BotGuestChatsSection teamId={teamId} bot={bot} chats={guestChats} />
@@ -268,7 +255,6 @@ export function BotDetailsPanel({
               }
               onEdited={onEdited}
               onEditTrigger={onEditTrigger}
-              runtime={runtime}
               onClose={() => setBotDetailsOpen(bot, false)}
             />
             <BotRuntimeSection

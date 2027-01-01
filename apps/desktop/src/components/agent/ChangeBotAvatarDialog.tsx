@@ -113,6 +113,7 @@ function ChangeBotAvatarDialog({
             src={shown ? botAvatarSrc(shown) : photo}
             name={title ?? ''}
             onUpload={upload}
+            paste
           />
         </div>
         <AgentAvatarGrid value={picked} onChange={setPicked} onPreview={setPreview} faces={faces} />

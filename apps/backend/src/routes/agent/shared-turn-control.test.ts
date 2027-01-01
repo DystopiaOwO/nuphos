@@ -18,13 +18,16 @@ import * as grants from '@/lib/byos/connector-grants'
 import { AppError } from '@/lib/errors'
 import { useAgentDb } from '@/lib/test/doubles/agent-db'
 import { useAgentRunStore } from '@/lib/test/doubles/agent-run-store'
+import { useDb } from '@/lib/test/doubles/db'
 import { useIdentity } from '@/lib/test/doubles/identity'
+import { useRedis } from '@/lib/test/doubles/redis'
 import { useSessionExecutionState } from '@/lib/test/doubles/session-execution-state'
 
 const teamId = 'aaaaaaaaaaaaaaaaaaaaaaaa'
 const me = 'bbbbbbbbbbbbbbbbbbbbbbbb'
 let member = true
 let activeActor: string | null = null
+let redis = false
 let cancelled = 0
 let steered = 0
 let steeredWith: unknown[] = []
@@ -32,6 +35,8 @@ const conversation = { sessionId: 'shared-control', userId: 'owner', teamId, par
 
 let agentToken: { id: string; kind: 'agent'; name: string } | undefined
 
+// No team record, so the team is not end-to-end encrypted.
+useDb({ db: () => ({ collection: () => ({ findOne: async () => null }) }) })
 useIdentity({
   authenticateToken: async () => ({
     user: { id: me },
@@ -40,8 +45,10 @@ useIdentity({
   getTeamMembership: async () => (member ? { role: 'MEMBER' } : null),
 })
 useAgentDb({
+  markConversationStopped: async () => {},
   getReadableConversation: async (_id, _user, team) => (team === teamId ? conversation : null),
 })
+useRedis({ redisEnabled: () => redis })
 useAgentRunStore({
   getActiveAgentRunForSession: async () =>
     activeActor
@@ -81,7 +88,7 @@ useSessionExecutionState({
         reason: 'noRunningTurn',
       })
 
-    return 'receipt'
+    return { text: 'receipt' }
   },
 })
 let refuse = false
@@ -99,6 +106,7 @@ app.onError((error, c) =>
 beforeEach(async () => {
   member = true
   activeActor = null
+  redis = false
   cancelled = 0
   steered = 0
   refuse = false
@@ -133,6 +141,14 @@ test('you steer a running turn you are the actor of, including agent-started one
 
 test("another person's running turn refuses the steer, so the message waits its turn", async () => {
   activeActor = 'cccccccccccccccccccccccc'
+  expect((await request('steer')).status).toBe(409)
+  expect(steered).toBe(0)
+})
+
+// The runtime can be working before the backend has a run for it: a background cycle
+// opens one only at its first output.
+test('a turn with no run on record is steered by nobody', async () => {
+  redis = true
   expect((await request('steer')).status).toBe(409)
   expect(steered).toBe(0)
 })

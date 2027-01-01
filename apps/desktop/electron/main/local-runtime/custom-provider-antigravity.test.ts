@@ -7,13 +7,8 @@ import { test } from 'node:test'
 
 import { prepareIsolatedAgentHome } from './agent-home.ts'
 import { antigravitySettings, applyAntigravityProvider } from './custom-provider-antigravity.ts'
-import {
-  checkCustomProvider,
-  customProviderLaunch,
-  parseCustomProvider,
-  providerAccount,
-  saveCustomProvider,
-} from './custom-provider.ts'
+import { checkCustomProvider, saveCustomProvider } from './custom-provider-save.ts'
+import { customProviderLaunch, parseCustomProvider, providerAccount } from './custom-provider.ts'
 
 import type { KeyStore } from './custom-provider.ts'
 import type { AddressInfo } from 'node:net'
@@ -137,10 +132,16 @@ test('a Google Cloud project is named by its ID and a location, and only for Ant
     project: 'my-project',
     location: 'global',
   })
-  assert.equal(
-    parseCustomProvider({ ...cloud, location: 'us-central1' }, 'antigravity').baseUrl,
-    'https://us-central1-aiplatform.googleapis.com',
-  )
+  for (const [location, host] of [
+    ['global', 'aiplatform.googleapis.com'],
+    ['us', 'aiplatform.us.rep.googleapis.com'],
+    ['eu', 'aiplatform.eu.rep.googleapis.com'],
+    ['us-central1', 'us-central1-aiplatform.googleapis.com'],
+  ])
+    assert.equal(
+      parseCustomProvider({ ...cloud, location }, 'antigravity').baseUrl,
+      `https://${host}`,
+    )
   for (const project of ['', 'My-Project', 'abc', 'my-project-', 'a'.repeat(31)])
     assert.throws(() => parseCustomProvider({ ...cloud, project }, 'antigravity'), /project ID/u)
   assert.throws(

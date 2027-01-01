@@ -6,12 +6,10 @@ import { AppError } from '@/lib/errors'
 import { getGoogleAccessToken, getGoogleProfile } from '@/lib/identity/google'
 import { findLiveSession, isSessionToken } from '@/lib/identity/sessions'
 import { mapUser, teams, users } from '@/lib/identity/shared'
-import { verifyNuphosToken } from '@/lib/identity/token'
 
 import type { NuphosUserDoc } from '@/lib/identity/shared'
 import type { AuthenticatedIdentity, NuphosUser } from '@/lib/identity/types'
-
-export { signNuphosToken } from '@/lib/identity/token'
+import type { Filter } from 'mongodb'
 
 export async function setupIdentityIndexes(): Promise<void> {
   await Promise.all([
@@ -27,39 +25,26 @@ export async function setupIdentityIndexes(): Promise<void> {
 }
 
 /**
- * A sign-in session (`nus_…`), or a short-lived JWT the backend minted for an
- * agent run. Only a session carries `sessionId`; only a JWT is an agent run,
- * which `requireAuth` keeps off routes that mint credentials. `touch: false` checks
- * a session without counting it as use.
+ * A sign-in session (`nus_…`); no other bearer authenticates here.
+ * `touch: false` checks a session without counting it as use.
  */
 export async function authenticateToken(
   token: string,
   touch = true,
 ): Promise<AuthenticatedIdentity | null> {
   const session = isSessionToken(token) ? await findLiveSession(token, touch) : null
-  const claims = session ? null : verifyNuphosToken(token)
-  const credential = session
-    ? { userId: session.userId, issuedAt: session.createdAt }
-    : claims && { userId: claims.sub, issuedAt: new Date(claims.iat * 1000) }
 
-  if (!credential) return null
-  const user = await getNuphosUserForCredential(credential.userId, credential.issuedAt)
+  if (!session) return null
+  const user = await getNuphosUserForCredential(session.userId, session.createdAt)
 
   if (!user) return null
 
-  return {
-    user,
-    cacheHit: false,
-    provider: 'nuphos',
-    ...(session ? { sessionId: session._id.toHexString() } : {}),
-    ...(claims ? { agentRun: true } : {}),
-  }
+  return { user, cacheHit: false, provider: 'nuphos', sessionId: session._id.toHexString() }
 }
 
 /**
- * A sign-in session only, never an agent run: what a browser cookie carries.
- * Every cookie-authenticated page uses this, so a run's JWT set as a cookie
- * reaches nothing a sign-in reaches there.
+ * A sign-in session only: what a browser cookie carries. Every
+ * cookie-authenticated page uses this.
  */
 export async function authenticateSession(token: string): Promise<AuthenticatedIdentity | null> {
   const identity = isSessionToken(token) ? await authenticateToken(token) : null
@@ -180,15 +165,25 @@ export async function getNuphosUserById(userId: string): Promise<NuphosUser | nu
 }
 
 /**
+ * The `signedInAt` of what a request signs in or approves. Take it before the
+ * check, so that a "sign out everywhere" during the request, or before the
+ * credential is issued, still ends it. A second early because
+ * `sessionsInvalidBefore` counts whole seconds.
+ */
+export const signInTime = () => new Date(Date.now() - 1000)
+
+/**
  * The live user behind a credential issued at `issuedAt`, unless "sign out
  * everywhere" (a password reset) happened since, as for session tokens.
  */
 export async function getNuphosUserForCredential(
   userId: string,
   issuedAt: Date,
+  condition: Filter<NuphosUserDoc> = {},
 ): Promise<NuphosUser | null> {
   if (!MongoObjectId.isValid(userId)) return null
   const user = await users().findOne({
+    ...condition,
     _id: new MongoObjectId(userId),
     deletedAt: { $exists: false },
   })

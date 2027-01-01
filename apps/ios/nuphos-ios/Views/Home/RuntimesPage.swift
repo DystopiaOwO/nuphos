@@ -6,6 +6,8 @@ import SwiftUI
 struct RuntimesPage: View {
     @Environment(AgentStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
+    /// The computer whose screen a link asked for; cleared once it opens.
+    private let linkedDeviceId: Binding<String?>
     /// A computer's own desktop, opened from its box.
     @State private var showSetup = false
     @State private var showWorkspaceSetup = false
@@ -21,6 +23,10 @@ struct RuntimesPage: View {
     @State private var restarts: [String: ComputerUpdate.Restart] = [:]
     /// The computer whose software sheet is open.
     @State private var software: SoftwareTarget?
+
+    init(linkedDeviceId: Binding<String?> = .constant(nil)) {
+        self.linkedDeviceId = linkedDeviceId
+    }
 
     struct SoftwareTarget: Identifiable {
         let deviceId: String
@@ -95,6 +101,15 @@ struct RuntimesPage: View {
             }
         }
         .desktop($desktop)
+        // Waits for a device list read with this page open, which names only the computers this viewer may
+        // open: a list kept from before may be out of date.
+        .onChange(of: store.agentDevicesReads) { _, _ in
+            guard let deviceId = linkedDeviceId.wrappedValue, let team = store.selectedTeam else { return }
+            // An offline computer stays on the list; its screen must not open by itself later.
+            linkedDeviceId.wrappedValue = nil
+            guard let runtimeId = store.agentDevices.first(where: { $0.deviceId == deviceId })?.desktopRuntimeId else { return }
+            desktop = .computer(teamId: team.id, runtimeId: runtimeId, token: store.token)
+        }
         .environment(\.desktopBeside, nil)
         .task(id: store.selectedTeam?.id) {
             if store.teams.isEmpty { await store.loadTeams() }
@@ -183,15 +198,16 @@ struct RuntimesPage: View {
             ForEach(orderedBoxes) { box in
                 Section {
                     SelectorBoxHeader(box: box, current: false, expanded: true, metricsUnavailable: store.agentDevicesError, showsChevron: false,
-                                      accessory: AnyView(HStack(spacing: 4) { softwareChip(box); actions(box) }))
-                        .listRowInsets(EdgeInsets(top: 16, leading: 20, bottom: 16, trailing: 12))
+                                      accessory: AnyView(menu(box)), compact: true,
+                                      statusAccessory: AnyView(softwareChip(box)))
+                        .listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 4, trailing: 12))
                     #if os(iOS) && !NUPHOS_SHARE_EXTENSION
                     // This iPhone's own state and Stop, above its runtimes as a Box's are.
                     if box.id == thisIPhoneBox?.id { ThisIPhoneRows() }
                     #endif
                     if let device = box.device, let state = device.box?.state, NewBox.stateLabel(state) != nil {
                         BoxStateRow(device: device, state: state)
-                            .listRowInsets(EdgeInsets(top: 12, leading: 44, bottom: 12, trailing: 20))
+                            .listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 12, trailing: 20))
                     }
                     // This iPhone's runtimes, and their sign-in, come after Use this iPhone: until it is
                     // on and online they could not answer, so they stay out of sight.
@@ -200,21 +216,24 @@ struct RuntimesPage: View {
                             NavigationLink {
                                 RuntimeDestination(runtime: runtime).environment(store)
                             } label: {
-                                SelectorAgentRow(runtime: runtime, quota: store.quotas[runtime.id], selected: false, updating: updating(runtime, in: box))
+                                SelectorAgentRow(runtime: runtime, quota: store.quotas[runtime.id], selected: false, updating: updating(runtime, in: box), compact: true)
                             }
-                            .listRowInsets(EdgeInsets(top: 12, leading: 44, bottom: 12, trailing: 20))
+                            .navigationLinkIndicatorVisibility(.hidden)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
                         }
                         if box.agents.isEmpty, let device = box.device, device.box == nil, !device.canAddRuntime {
                             Text("No runtime yet. Install Claude Code or Codex on \(device.label) and sign in.")
                                 .font(.system(size: 13)).foregroundStyle(Theme.muted)
-                                .listRowInsets(EdgeInsets(top: 12, leading: 44, bottom: 12, trailing: 20))
+                                .listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 12, trailing: 20))
                         }
                     }
                 }
                 .listRowBackground(Theme.surface)
             }
         }
-        .listSectionSpacing(20)
+        .listSectionSpacing(12)
+        .contentMargins(.top, 4, for: .scrollContent)
         .listRowSeparator(.hidden)
         .scrollContentBackground(.hidden)
         #if os(iOS) && !NUPHOS_SHARE_EXTENSION
@@ -266,30 +285,29 @@ struct RuntimesPage: View {
     /// A runtime whose CLI, or the Nuphos on its computer, is restarting for an update.
     private func updating(_ runtime: RuntimeInstance, in box: SelectorBox) -> Bool {
         guard let device = box.device else { return false }
-        return restarts[device.deviceId] != nil || ComputerUpdate.updating(updates[device.deviceId])?.id == runtime.provider.rawValue
+        return restarts[device.deviceId] != nil || device.running && ComputerUpdate.updating(updates[device.deviceId])?.id == runtime.provider.rawValue
     }
 
     /// A computer's software, once its host reported it: Update while anything is outdated,
-    /// Updating… while it runs, a chevron otherwise.
+    /// Updating… while it runs, nothing otherwise (the actions menu opens it).
     @ViewBuilder private func softwareChip(_ box: SelectorBox) -> some View {
-        if let target = softwareTargets.first(where: { "device:\($0.deviceId)" == box.id }), let update = updates[target.deviceId] {
+        if let target = softwareTargets.first(where: { "device:\($0.deviceId)" == box.id }),
+           let update = updates[target.deviceId],
+           restarts[target.deviceId] != nil
+            || box.device?.running == true && (ComputerUpdate.updating(update) != nil || ComputerUpdate.outdated(update)) {
             Button { software = target } label: {
                 if restarts[target.deviceId] != nil || ComputerUpdate.updating(update) != nil {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         ProgressView().controlSize(.mini).tint(Theme.muted)
                         Text("Updating…")
                     }
                     .modifier(SoftwareChip(tint: Theme.muted))
-                } else if ComputerUpdate.outdated(update) {
+                } else {
                     HStack(spacing: 6) {
-                        LucideIcon("rotate-cw").font(.system(size: 14))
+                        LucideIcon("rotate-cw").font(.system(size: 11))
                         Text("Update")
                     }
                     .modifier(SoftwareChip(tint: Theme.link))
-                } else {
-                    LucideIcon(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.muted)
-                        .frame(width: 32, height: 44).contentShape(.rect)
-                        .accessibilityLabel("Software")
                 }
             }
             .buttonStyle(.plain)
@@ -304,9 +322,15 @@ struct RuntimesPage: View {
             let desktopRuntimeId = waitsForThisIPhone(box) ? nil : device.desktopRuntimeId
             // Adding a runtime configures the computer, so it is for its managers, exactly as Desktop's + is.
             let addsRuntime = device.canAddRuntime && !waitsForThisIPhone(box)
-            let deletable = NewBox.deletable(isBox: device.box != nil, access: device.access)
-            if desktopRuntimeId != nil || addsRuntime || deletable {
+            let deletable = NewBox.deletable(isBox: device.box != nil, canDelete: device.canDelete, access: device.access)
+            // Software has no chevron on the row, so the menu leads there instead.
+            let softwareTarget = softwareTargets.first(where: { "device:\($0.deviceId)" == box.id })
+            if desktopRuntimeId != nil || addsRuntime || deletable || softwareTarget != nil {
                 Menu {
+                    if let softwareTarget {
+                        Button { software = softwareTarget } label: { Label("Software", systemImage: "cpu") }
+                            .accessibilityIdentifier("software-menu-\(box.id)")
+                    }
                     if let desktopRuntimeId, let team = store.selectedTeam {
                         Button {
                             desktop = .computer(teamId: team.id, runtimeId: desktopRuntimeId, token: store.token)
@@ -327,13 +351,34 @@ struct RuntimesPage: View {
                         .accessibilityIdentifier("delete-\(box.id)")
                     }
                 } label: {
-                    LucideIcon("ellipsis").foregroundStyle(Theme.muted).frame(width: 44, height: 44).contentShape(.rect)
+                    LucideIcon("ellipsis").foregroundStyle(Theme.muted).frame(width: 36, height: 28).contentShape(.rect)
                 }
                 // Restarting Nuphos stops everything on the computer: nothing else starts meanwhile.
                 .disabled(restarts[device.deviceId] != nil)
                 .accessibilityLabel("Computer actions")
                 .accessibilityIdentifier("actions-\(box.id)")
             }
+        }
+    }
+
+    /// The page renders with every load reading, every few seconds, and an open menu that is built again
+    /// drops the tap being made on it: this one is built again only when what it offers can change.
+    private func menu(_ box: SelectorBox) -> some View {
+        Steady(device: box.device?.withoutMetrics, agents: box.agents, waits: waitsForThisIPhone(box),
+               restarting: box.device.map { restarts[$0.deviceId] != nil } ?? false, menu: actions(box))
+            .equatable()
+    }
+
+    /// The menu comes built, so that nothing read to build it, such as the computers, renders this view.
+    private struct Steady<Menu: View>: View, Equatable {
+        let device: AgentDevice?
+        let agents: [RuntimeInstance]
+        let waits: Bool
+        let restarting: Bool
+        let menu: Menu
+        var body: some View { menu }
+        static func == (old: Self, new: Self) -> Bool {
+            old.device == new.device && old.agents == new.agents && old.waits == new.waits && old.restarting == new.restarting
         }
     }
 
@@ -472,10 +517,9 @@ private struct SoftwareChip: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .font(.system(size: 15, weight: .medium)).foregroundStyle(tint).lineLimit(1)
-            .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(Theme.sunken, in: Capsule())
-            .frame(minHeight: 44).contentShape(.rect)
+            .font(.system(size: 12, weight: .medium)).foregroundStyle(tint).lineLimit(1)
+            .padding(.vertical, 4)
+            .contentShape(.rect)
             .fixedSize()
     }
 }

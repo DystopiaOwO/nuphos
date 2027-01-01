@@ -17,7 +17,6 @@ import { toast } from '../ui/toast'
 import { rebirthBot } from './rebirthBot'
 
 import type { AgentFace } from '../../api/agent-types'
-import type { RuntimeControl } from '../agent/panel/RuntimeSelector'
 
 export function RebirthBotModal({
   title,
@@ -75,7 +74,6 @@ export function BotDetailsCard({
   canOpenDesktop,
   onEdited,
   onEditTrigger,
-  runtime,
   onClose,
 }: {
   teamId: string
@@ -89,8 +87,6 @@ export function BotDetailsCard({
   onEdited: () => void
   /** Starts this message to the Bot in the chat's composer. */
   onEditTrigger?: (message: string) => void
-  /** The owner's control of the Bot's runtime, changed in Edit Bot. */
-  runtime?: RuntimeControl
   /** Hides the details; the chat's heading opens them again. */
   onClose?: () => void
 }) {
@@ -178,11 +174,11 @@ export function BotDetailsCard({
       )}
       {editing && (
         <EditBotDialog
+          key={bot}
           sessionId={bot}
           teamId={teamId}
           title={title}
           onEditTrigger={onEditTrigger}
-          runtime={runtime}
           onClose={() => {
             setEditing(false)
             onEdited()

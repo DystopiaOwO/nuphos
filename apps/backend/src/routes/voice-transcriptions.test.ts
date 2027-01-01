@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { Hono } from 'hono'
 
 import { config } from '@/config'
 import { errorHandler } from '@/lib/errors'
 import { useBoxInstaboxLimit } from '@/lib/test/doubles/box-instabox-limit'
 
-import type { TeamAuthVariables } from '@/middleware/auth'
+import type { TeamAuthVariables, VerifiedTeamId } from '@/middleware/auth'
 
 let subscribed = true
 
@@ -22,7 +22,7 @@ const { voiceTranscriptionsRoutes } = await import('@/routes/voice-transcription
 const app = new Hono<{ Variables: TeamAuthVariables }>()
 
 app.use('*', async (c, next) => {
-  c.set('teamId', '64b5f1c2e4b0a1d2c3e4f501')
+  c.set('teamId', '64b5f1c2e4b0a1d2c3e4f501' as VerifiedTeamId)
   await next()
 })
 app.route('/', voiceTranscriptionsRoutes)
@@ -125,11 +125,28 @@ describe('POST /teams/:teamId/voice-transcriptions', () => {
     expect((await transcribe({ prompt: 'x' })).status).toBe(400)
   })
 
-  test('reports an OpenAI failure', async () => {
+  test('reports an OpenAI failure, logging its status and code without the message', async () => {
     globalThis.fetch = (async () =>
-      Response.json({ error: { message: 'nope' } }, { status: 500 })) as unknown as typeof fetch
+      Response.json(
+        { error: { message: 'bad key sk-abc', type: 'requests', code: 'insufficient_quota' } },
+        { status: 429 },
+      )) as unknown as typeof fetch
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
 
-    expect((await transcribe({ file: audio })).status).toBe(503)
+    try {
+      expect((await transcribe({ file: audio })).status).toBe(503)
+      const lines = logged.mock.calls.map(([line]) => String(line))
+      const line = lines.find((entry) => entry.includes('voice.transcription.upstream_failed'))
+
+      expect(JSON.parse(line ?? '{}')).toMatchObject({
+        upstreamStatus: 429,
+        upstreamErrorType: 'requests',
+        upstreamErrorCode: 'insufficient_quota',
+      })
+      expect(line).not.toContain('sk-abc')
+    } finally {
+      logged.mockRestore()
+    }
   })
 })
 

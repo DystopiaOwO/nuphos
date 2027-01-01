@@ -1,7 +1,8 @@
+import clsx from 'clsx'
 import { ArrowLeft, Download, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 
-import { api } from '../api'
+import { api, parseAtlasError } from '../api'
 import { downloadArtifact } from '../components/agent/artifacts/artifactActions'
 import { AppAlertDialog } from '../components/ui/alert-dialog'
 import { Button } from '../components/ui/button'
@@ -11,24 +12,29 @@ import { toast } from '../components/ui/toast'
 import { useTheme } from '../hooks/useTheme'
 import { t } from '../i18n'
 
+import { canDeleteBoard, canEditBoard } from './teamBoardAccess'
 import { teamBoardExportVersion } from './teamBoardExport'
 import { TeamBoardFrame } from './TeamBoardFrame'
+import { TeamBoardShareMenu } from './TeamBoardShareMenu'
 import { isBoardMissing, isBoardUnavailable, useTeamBoard } from './useTeamBoards'
 
 /** One board: its page in the sandbox, under the host's own toolbar. */
 export function TeamBoardView({
   teamId,
   boardId,
-  canEdit,
+  currentUserId,
+  teamWriter,
   onBack,
 }: {
   teamId: string
   boardId: string
-  canEdit: boolean
+  currentUserId: string
+  /** An Editor or Administrator, for what the board itself doesn't decide. */
+  teamWriter: boolean
   onBack: () => void
 }) {
   const { resolved: theme } = useTheme()
-  const { board, items } = useTeamBoard(teamId, boardId)
+  const { board, items, runners } = useTeamBoard(teamId, boardId, teamWriter)
   const [renaming, setRenaming] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -42,7 +48,7 @@ export function TeamBoardView({
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="text-[13px] text-secondary">
           {isBoardMissing(board.error)
-            ? t('This Board was deleted.')
+            ? t('This Board was deleted or is no longer shared with you.')
             : t('Could not load this Board.')}
         </p>
         <div className="flex gap-2">
@@ -57,6 +63,34 @@ export function TeamBoardView({
         </div>
       </div>
     )
+  }
+
+  const canEdit = canEditBoard(value, teamWriter)
+  const canDelete = canDeleteBoard(value, teamWriter)
+  // Running a script takes a team write role on top of editing the Board.
+  const canRun = canEdit && teamWriter
+  const scripts = (canRun ? runners.data : undefined) ?? []
+  const running = scripts.some((runner) => runner.running)
+
+  /** Reads the board again and starts its runners; each result arrives as an item change. */
+  const reload = async () => {
+    const started = Promise.allSettled(
+      scripts
+        .filter((runner) => !runner.running)
+        .map((runner) => api.teamBoardRunnerRun(teamId, boardId, runner.id)),
+    )
+
+    void board.refetch()
+    void items.refetch()
+    const failed = (await started).find(
+      (result) =>
+        result.status === 'rejected' &&
+        // Someone else, or its schedule, started it first.
+        parseAtlasError(result.reason).code !== 'board_runner_running',
+    )
+
+    if (failed?.status === 'rejected') toast.apiError(t('Refresh failed'), failed.reason)
+    if (canRun) await runners.refetch()
   }
 
   const exportBoard = async () => {
@@ -92,11 +126,18 @@ export function TeamBoardView({
           maxLength={200}
           className="min-w-0 flex-1 truncate text-[13px] font-medium text-main"
         />
+        <TeamBoardShareMenu
+          teamId={teamId}
+          board={value}
+          currentUserId={currentUserId}
+          teamWriter={teamWriter}
+        />
         <IconButton
-          label={t('Reload')}
-          icon={<RefreshCw />}
+          label={scripts.length ? t('Refresh data') : t('Reload')}
+          icon={<RefreshCw className={clsx(running && 'animate-spin')} />}
           size="sm"
-          onClick={() => void Promise.all([board.refetch(), items.refetch()])}
+          aria-busy={running}
+          onClick={() => void reload()}
         />
         <IconButton
           label={t('Export')}
@@ -105,7 +146,7 @@ export function TeamBoardView({
           disabled={exporting}
           onClick={() => void exportBoard()}
         />
-        {canEdit && (
+        {canDelete && (
           <IconButton
             label={t('Delete Board')}
             icon={<Trash2 />}
@@ -123,10 +164,10 @@ export function TeamBoardView({
         theme={theme}
       />
       <AppAlertDialog
-        open={canEdit && deleting}
+        open={canDelete && deleting}
         destructive
         title={t('Delete this Board?')}
-        description={t('"{title}" and its items are removed for everyone in the team.', {
+        description={t('"{title}" and its items are removed for everyone who can see it.', {
           title: value.title,
         })}
         confirmLabel={t('Delete')}

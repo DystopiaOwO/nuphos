@@ -4,6 +4,7 @@ import type { EntityRef, ResolvedEntityRef } from './entity-ref-types.ts'
 import type {
   BotImportPreview,
   BotImportSelection,
+  BotImportSource,
   BotImportStart,
   BotImportTarget,
   BotTemplate,
@@ -28,7 +29,7 @@ export type WindowChannelsApi = {
     id: string,
     selection: BotImportSelection,
   ): Promise<BotImportPreview>
-  agentSaveGrokExportSkill(): Promise<void>
+  agentSaveBotExportSkill(source: BotImportSource): Promise<void>
   agentCreateChannel(
     teamId: string,
     group?: boolean,
@@ -82,6 +83,14 @@ export type WindowChannelsApi = {
   agentRemoveChannelAgent(channelId: string, teamId: string, agentSessionId: string): Promise<void>
   agentNotifyMention(args: {
     messageId: string
+    byBot?: boolean
+    title: string
+    body: string
+    sessionId: string
+    teamId?: string
+  }): Promise<void>
+  agentNotifyBotPost(args: {
+    activitySeq: number
     title: string
     body: string
     sessionId: string

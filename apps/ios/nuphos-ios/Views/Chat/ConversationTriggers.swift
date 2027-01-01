@@ -10,7 +10,10 @@ struct ConversationTrigger: Decodable, Identifiable {
     let nextRunAt: String?
     let canManage: Bool?
     let messageTemplate: String?
+    /// Why Nuphos paused it, when the owner has to act before turning it back on.
+    let executionAuthorizationError: String?
 
+    var pauseReason: String? { enabled ? nil : executionAuthorizationError }
     var schedule: String { scheduleDescription ?? (triggerType == "cron" ? String(localized: "Schedule: \(cronExpression ?? "") (UTC)") : String(localized: "When a webhook arrives")) }
     var nextRun: Date? {
         guard let nextRunAt else { return nil }
@@ -24,6 +27,7 @@ struct ConversationTriggers: View {
     let teamId: String
     let sessionId: String
     let token: String
+    var readOnly = false
     /// Starts a message asking the agent to change a Trigger; without one, the details say to ask in the conversation.
     var onEdit: ((String) -> Void)? = nil
     /// The Trigger whose details open over the list once it loads: one a post named (#6602).
@@ -52,6 +56,7 @@ struct ConversationTriggers: View {
                                 Text(trigger.name).foregroundStyle(Theme.heading)
                                 Text(trigger.schedule).font(.caption).foregroundStyle(Theme.body)
                                 if let next = nextRunLabel(trigger) { Text(next).font(.caption).foregroundStyle(Theme.body) }
+                                if let reason = trigger.pauseReason { Text(reason).font(.caption).foregroundStyle(Theme.warning) }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
@@ -62,8 +67,10 @@ struct ConversationTriggers: View {
                             Task { await toggle(trigger, enabled: enabled) }
                         })) { EmptyView() }
                         .labelsHidden()
+                        .tint(Theme.toggleOn)
                         .disabled(trigger.canManage != true || pending.contains(trigger.id))
                         .accessibilityLabel("Enable \(trigger.name)")
+                        .disabled(readOnly)
                     }
                 }
             }
@@ -103,16 +110,19 @@ struct ConversationTriggers: View {
             Section {
                 Text(trigger.schedule)
                 if let next = nextRunLabel(trigger) { Text(next).foregroundStyle(Theme.muted) }
+                if let reason = trigger.pauseReason { Text(reason).foregroundStyle(Theme.warning) }
             }
-            Section {
-                if let onEdit {
-                    Button("Edit") {
-                        onEdit(String(localized: "Edit your trigger “\(trigger.name)”: "))
-                        dismiss()
+            if !readOnly && trigger.canManage == true {
+                Section {
+                    if let onEdit {
+                        Button("Edit") {
+                            onEdit(String(localized: "Edit your trigger “\(trigger.name)”: "))
+                            dismiss()
+                        }
+                        .accessibilityIdentifier("trigger-edit")
+                    } else {
+                        Text("Ask here to change this trigger.").foregroundStyle(Theme.body)
                     }
-                    .accessibilityIdentifier("trigger-edit")
-                } else {
-                    Text("Ask here to change this trigger.").foregroundStyle(Theme.body)
                 }
             }
         }
@@ -133,7 +143,7 @@ struct ConversationTriggers: View {
     }
 
     private func toggle(_ trigger: ConversationTrigger, enabled: Bool) async {
-        guard pending.insert(trigger.id).inserted else { return }
+        guard !readOnly, trigger.canManage == true, pending.insert(trigger.id).inserted else { return }
         defer { pending.remove(trigger.id) }
         do {
             let _: ConversationTrigger = try await WorkspaceAPI.request(

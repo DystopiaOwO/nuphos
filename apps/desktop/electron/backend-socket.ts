@@ -1,9 +1,13 @@
 import { subscribe } from 'node:diagnostics_channel'
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { unescape } from 'node:querystring'
 
 import { ProxyAgent, Socks5ProxyAgent } from 'undici'
 
 import { captureMain } from './analytics.ts'
 
+import type { Socket } from 'node:net'
 import type { Dispatcher } from 'undici'
 
 type DialFailure = {
@@ -24,17 +28,43 @@ subscribe('undici:client:connectError', (message) => {
   connectErrors.set(connectParams.hostname, error.code ?? error.name)
 })
 
-// Nor does it carry the status of a handshake the server answered without upgrading.
-const refusals = new Map<string, number>()
+// Nor does it carry the status of a handshake the server answered without upgrading, or its reason.
+const refusals = new Map<string, { status: number; reason?: string } | undefined>()
 
 subscribe('undici:request:headers', (message) => {
   const { request, response } = message as {
     request: { origin: string; path: string }
-    response: { statusCode: number }
+    response: { statusCode: number; headers: Buffer[] }
   }
   const dialed = new URL(request.origin).host + request.path
 
-  if (refusals.has(dialed)) refusals.set(dialed, response.statusCode)
+  if (!refusals.has(dialed)) return
+  // Names and values take turns.
+  const headers = response.headers.map(String)
+  const named = headers.findIndex(
+    (name, at) => at % 2 === 0 && name.toLowerCase() === 'x-nuphos-refusal',
+  )
+
+  refusals.set(dialed, {
+    status: response.statusCode,
+    ...(named >= 0 && { reason: unescape(headers[named + 1] ?? '') }),
+  })
+})
+
+// Nor the bytes of a message still arriving, which only the connection under it counts.
+const connections = new Map<string, { socket?: Socket }>()
+
+subscribe('undici:client:sendHeaders', (message) => {
+  const { request, socket } = message as {
+    request: { origin: string; path: string }
+    socket: Socket
+  }
+  const dialed = new URL(request.origin).host + request.path
+  const connection = connections.get(dialed)
+
+  if (!connection) return
+  connections.delete(dialed)
+  connection.socket = socket
 })
 
 /**
@@ -57,12 +87,56 @@ const proxyTries = new Map<string, number>()
 /** One agent per proxy, kept open: a tunnel still on it must not be cut when the rule changes. */
 const proxyAgents = new Map<string, Dispatcher | undefined>()
 
-function agentFor(scheme: string, hostPort: string): Dispatcher | undefined {
-  if (scheme === 'PROXY') return new ProxyAgent(`http://${hostPort}`)
-  if (scheme === 'HTTPS') return new ProxyAgent(`https://${hostPort}`)
-  if (scheme === 'SOCKS5') return new Socks5ProxyAgent(`socks5://${hostPort}`)
+/** The URL of an HTTP proxy in a PAC result; SOCKS and `DIRECT` have none. */
+function httpProxyUrl(entry: string): string | undefined {
+  const [scheme, hostPort] = entry.split(' ')
+
+  if (scheme === 'PROXY') return `http://${hostPort}`
+  if (scheme === 'HTTPS') return `https://${hostPort}`
 
   return undefined
+}
+
+function agentFor(entry: string): Dispatcher | undefined {
+  const url = httpProxyUrl(entry)
+
+  if (url) return new ProxyAgent(url)
+  if (entry.startsWith('SOCKS5 ')) return new Socks5ProxyAgent(`socks5://${entry.slice(7)}`)
+
+  return undefined
+}
+
+/** Where the proxy the last dial opened through is kept, and what it holds. */
+let proxyFile: string | undefined
+let keptProxy: string | undefined
+
+/**
+ * Keeps the HTTP proxy that reaches the backend in `file`, empty when there is none. The MCP
+ * bridge runs in a process of its own that cannot ask Chromium, and reads it for each session.
+ */
+export function keepBackendProxyIn(file: string): void {
+  proxyFile = file
+  keptProxy = undefined
+}
+
+/** Tells a runtime this app starts where that file is; the proxy itself stays out of its environment. */
+export function backendProxyEnv(): Record<string, string> {
+  return proxyFile ? { NUPHOS_BACKEND_PROXY_FILE: proxyFile } : {}
+}
+
+function keepProxy(entry: string): void {
+  const url = httpProxyUrl(entry) ?? ''
+
+  if (!proxyFile || keptProxy === url) return
+  try {
+    mkdirSync(path.dirname(proxyFile), { recursive: true })
+    writeFileSync(`${proxyFile}.tmp`, url, { mode: 0o600 })
+    renameSync(`${proxyFile}.tmp`, proxyFile)
+    keptProxy = url
+  } catch (error) {
+    // The socket is up either way; the next one that opens tries again.
+    console.warn('[backend-socket] could not keep the proxy', error)
+  }
 }
 
 /** The entries of a PAC result that can be dialed, in order; SOCKS4, which undici lacks, is skipped. */
@@ -77,10 +151,7 @@ function proxyEntries(rule: string): string[] {
 
 /** A PAC entry as a dispatcher; `DIRECT` has none. */
 function proxyAgent(entry: string): Dispatcher | undefined {
-  const [scheme = '', hostPort] = entry.split(' ')
-
-  if (!hostPort) return undefined
-  if (!proxyAgents.has(entry)) proxyAgents.set(entry, agentFor(scheme, hostPort))
+  if (!proxyAgents.has(entry)) proxyAgents.set(entry, agentFor(entry))
 
   return proxyAgents.get(entry)
 }
@@ -124,21 +195,26 @@ export function routeBackendSocketsThroughSystemProxy(
 
 /**
  * The one way this app opens a WebSocket to its backend. `url` may be http(s) or ws(s).
- * `onRefused` gets the status the server answered with instead of upgrading.
+ * `onRefused` gets the status the server answered with instead of upgrading, and the reason if it gave one.
+ * `bytesReceived` counts what has arrived on the connection, parts of an unfinished message included.
  */
 export function dialBackend(
   url: URL | string,
   headers: Record<string, string>,
-  onRefused?: (status: number) => void,
-): WebSocket {
+  onRefused?: (status: number, reason?: string) => void,
+): WebSocket & { bytesReceived: () => number | undefined } {
   const target = new URL(String(url).replace(/^http/u, 'ws'))
   const dialed = target.host + target.pathname + target.search
 
   connectErrors.delete(target.hostname)
-  refusals.set(dialed, 0)
+  refusals.set(dialed, undefined)
+  const connection: { socket?: Socket } = {}
+
+  connections.set(dialed, connection)
   const entries = proxyEntries(proxyRules.get(target.host) ?? 'DIRECT')
   const tried = (proxyTries.get(target.host) ?? 0) % entries.length
-  const dispatcher = proxyAgent(entries[tried] ?? 'DIRECT')
+  const entry = entries[tried] ?? 'DIRECT'
+  const dispatcher = proxyAgent(entry)
   // undici's own Dispatcher type and the copy bundled with @types/node differ only in typings.
   const init = (dispatcher ? { headers, dispatcher } : { headers }) as unknown as WebSocketInit
   const socket = new WebSocket(target, init)
@@ -150,13 +226,16 @@ export function dialBackend(
     opened = true
     reportedFailures.clear()
     refusals.delete(dialed)
+    keepProxy(entry)
   })
   socket.addEventListener('error', () => {
     if (opened) return
-    const status = refusals.get(dialed)
+    const refusal = refusals.get(dialed)
 
     refusals.delete(dialed)
-    if (status) onRefused?.(status)
+    // A dial that failed before sending its headers still holds its entry.
+    if (connections.get(dialed) === connection) connections.delete(dialed)
+    if (refusal) onRefused?.(refusal.status, refusal.reason)
     // No answer from the backend: this proxy may be the one that is down, so the next dial
     // uses the next entry. A backend that answered was reached, and the proxy stays.
     else proxyTries.set(target.host, tried + 1)
@@ -173,5 +252,5 @@ export function dialBackend(
     captureMain('backend_socket_dial_failed', { ...failure, $process_person_profile: false })
   })
 
-  return socket
+  return Object.assign(socket, { bytesReceived: () => connection.socket?.bytesRead })
 }

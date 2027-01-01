@@ -1,6 +1,6 @@
 import { ipcRenderer } from 'electron'
 
-import type { TeamBoardChange } from '../../src/api/team-board-types'
+import type { TeamBoardChange, TeamBoardUpdate } from '../../src/api/team-board-types'
 
 // Team Boards (#5413) over the official API, and the pushes saying one changed.
 export const teamBoardsApi = {
@@ -14,11 +14,8 @@ export const teamBoardsApi = {
   teamBoardsList: (teamId: string) => ipcRenderer.invoke('teamBoards:list', teamId),
   teamBoardGet: (teamId: string, boardId: string) =>
     ipcRenderer.invoke('teamBoards:get', teamId, boardId),
-  teamBoardUpdate: (
-    teamId: string,
-    boardId: string,
-    input: { title?: string; folderId?: string | null },
-  ) => ipcRenderer.invoke('teamBoards:update', teamId, boardId, input),
+  teamBoardUpdate: (teamId: string, boardId: string, input: TeamBoardUpdate) =>
+    ipcRenderer.invoke('teamBoards:update', teamId, boardId, input),
   teamBoardDelete: (teamId: string, boardId: string) =>
     ipcRenderer.invoke('teamBoards:delete', teamId, boardId),
   teamBoardItems: (teamId: string, boardId: string) =>
@@ -34,6 +31,10 @@ export const teamBoardsApi = {
   ) => ipcRenderer.invoke('teamBoards:updateItem', teamId, boardId, itemId, { version, data }),
   teamBoardItemDelete: (teamId: string, boardId: string, itemId: string, version: number) =>
     ipcRenderer.invoke('teamBoards:deleteItem', teamId, boardId, itemId, version),
+  teamBoardRunners: (teamId: string, boardId: string) =>
+    ipcRenderer.invoke('teamBoards:runners', teamId, boardId),
+  teamBoardRunnerRun: (teamId: string, boardId: string, runnerId: string) =>
+    ipcRenderer.invoke('teamBoards:runRunner', teamId, boardId, runnerId),
   onTeamBoardChanges: (cb: (change: TeamBoardChange) => void) => {
     const handler = (_e: unknown, change: TeamBoardChange) => cb(change)
 

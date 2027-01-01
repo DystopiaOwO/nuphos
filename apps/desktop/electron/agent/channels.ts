@@ -1,4 +1,6 @@
-import { callJson, teamQuery } from './http'
+import { openConversation, sealText, sealTitle } from '../vault/conversation.ts'
+
+import { callJson, teamQuery } from './http.ts'
 
 import type { ChannelAgent, ChannelMention } from '../../src/api/agent-types'
 import type {
@@ -22,7 +24,7 @@ export async function createChannel(
 ): Promise<{ sessionId: string }> {
   return callJson('POST', `/agent/channels${teamQuery(teamId)}`, {
     ...(group ? { group } : {}),
-    ...(title ? { title } : {}),
+    ...(title ? { title: await sealTitle(teamId, title) } : {}),
   })
 }
 
@@ -48,7 +50,10 @@ export async function createBot(
   teamId: string,
   bot: NewBot = {},
 ): Promise<{ sessionId: string; title: string; avatar: string; avatarBackground?: string }> {
-  return callJson('POST', `/agent/bots${teamQuery(teamId)}`, bot)
+  return callJson('POST', `/agent/bots${teamQuery(teamId)}`, {
+    ...bot,
+    ...(bot.title ? { title: await sealTitle(teamId, bot.title) } : {}),
+  })
 }
 
 /** "Make this a Bot": the Task gets its face and is asked to name itself. */
@@ -88,7 +93,7 @@ export async function removeChannelAgent(
 /**
  * `id` makes a resend the same message; `upload` is a finished upload's group;
  * `mentions` are the user ids of the composer's mention chips; `replyTo` is the
- * id of the post it answers.
+ * id of the post it answers. An encrypted team's text leaves sealed for the channel.
  */
 export async function postChannelMessage(
   channelId: string,
@@ -100,7 +105,7 @@ export async function postChannelMessage(
   replyTo?: string,
 ): Promise<{ id: string }> {
   return callJson('POST', `${at(channelId)}/channel-messages${teamQuery(teamId)}`, {
-    text,
+    text: text && (await sealText(teamId, channelId, text)),
     id,
     ...(upload ? { upload } : {}),
     ...(mentions?.length ? { mentions } : {}),
@@ -122,7 +127,16 @@ export async function resolveChannelAttachment(
 
 /** The Inbox's channel entries: posts that @mention the viewer. */
 export async function listChannelMentions(teamId: string): Promise<{ mentions: ChannelMention[] }> {
-  return callJson('GET', `/agent/channels/mentions${teamQuery(teamId)}`)
+  const { mentions } = await callJson<{ mentions: ChannelMention[] }>(
+    'GET',
+    `/agent/channels/mentions${teamQuery(teamId)}`,
+  )
+
+  return {
+    mentions: await Promise.all(
+      mentions.map((mention) => openConversation(teamId, mention.channelId, mention)),
+    ),
+  }
 }
 
 export function startBotOnboarding(
@@ -173,8 +187,10 @@ export async function readBotGuestChat(
   chatId: string,
   teamId: string,
 ): Promise<{ messages: BotGuestMessage[] }> {
-  return callJson(
+  const chat = await callJson<{ messages: BotGuestMessage[] }>(
     'GET',
     `${at(botId)}/guest-chats/${encodeURIComponent(chatId)}${teamQuery(teamId)}`,
   )
+
+  return openConversation(teamId, chatId, chat)
 }

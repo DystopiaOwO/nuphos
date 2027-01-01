@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   noAgentToRun,
+  pausedBoxLabel,
   runtimeControlSendBlock,
   runtimeGone,
   selectedAgentName,
@@ -52,6 +53,13 @@ test('yellow: a signed-out agent on an online Box cannot send', () => {
 
   assert.equal(selectedAgentReachability(signedOut), 'signIn')
   assert.equal(runtimeControlSendBlock(signedOut), 'The runtime needs to sign in')
+})
+
+test('a refused sign-in is shown as signed out, but a message can still try it again', () => {
+  const refused = control({ online: true, signedIn: false, signInRefused: true })
+
+  assert.equal(selectedAgentReachability(refused), 'signIn')
+  assert.equal(runtimeControlSendBlock(refused), null)
 })
 
 test('red: an agent on a computer that is away cannot send, whatever its sign-in', () => {
@@ -203,4 +211,14 @@ test('a runtime on a free Box the cleanup deleted is told apart from any other m
   assert.equal(wasDeletedFreeBox(team, 'local_user-1_dev-10'), false)
   assert.equal(wasDeletedFreeBox(team, 'cloud_runtime'), false)
   assert.equal(wasDeletedFreeBox({}, 'local_user-1_dev-1'), false)
+})
+
+test('a connected Box whose agent is absent is not a paused Box', () => {
+  const box = { provider: 'instabox' } as NonNullable<RuntimeInstance['local']>['box']
+
+  assert.equal(pausedBoxLabel(control({ online: false, box }).options?.[0]?.local), 'Box 1')
+  assert.equal(
+    pausedBoxLabel(control({ online: false, box, probeError: 'Stopped.' }).options?.[0]?.local),
+    null,
+  )
 })

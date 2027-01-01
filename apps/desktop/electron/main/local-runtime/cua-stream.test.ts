@@ -4,18 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
-import { CUA_PLUGIN_CACHE } from './agent-home.ts'
 import { CuaHost } from './cua-host.ts'
-import {
-  CUA_RESULT_MAX_CHARS,
-  LocalCuaStream,
-  cuaDriverConfig,
-  cuaServerConfig,
-  fitFrame,
-  localToolStreams,
-} from './cua-stream.ts'
+import { CUA_PLUGIN_CACHE } from './cua-paths.ts'
+import { LocalCuaStream, cuaDriverConfig, cuaServerConfig, localToolStreams } from './cua-stream.ts'
+import { CUA_RESULT_MAX_CHARS, fitFrame } from './cua-result.ts'
 
-import type { CuaElicitation } from './cua-host.ts'
+import type { CuaElicitation } from './cua-result.ts'
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 

@@ -3,28 +3,14 @@ import { z } from 'zod'
 import { boxMetricsSchema } from '../metrics-schema'
 
 import { agentUpdateSchema } from './agent-update-schema'
+import { LOCAL_AGENT_PROVIDERS } from './local-agent-providers'
 import { localUsageSchema } from './usage-schema'
 
+import type { LocalAgentProvider } from './local-agent-providers'
 import type { TunnelPurpose } from './tunnel-purpose'
+import type { EncryptedTurn } from '@/lib/team-encryption'
 
-export type { TunnelPurpose }
-
-export const LOCAL_AGENT_PROVIDERS = [
-  'claude-code',
-  'codex',
-  'grok',
-  'antigravity',
-  'opencode',
-  'dsh',
-  'hermes',
-  'pi',
-  'cursor',
-  'codebuddy',
-  'minimax',
-  'custom',
-] as const
-
-export type LocalAgentProvider = (typeof LOCAL_AGENT_PROVIDERS)[number]
+export { LOCAL_AGENT_PROVIDERS, type LocalAgentProvider, type TunnelPurpose }
 
 const controlChoicesSchema = z
   .array(
@@ -90,6 +76,7 @@ const localAgentStatusSchema = z.object({
     loggedIn: z.boolean().nullable(),
     /** Signed in with an API key rather than an account; never the key itself. */
     apiKey: z.boolean().optional().catch(undefined),
+    customProvider: z.string().max(300).optional().catch(undefined), // Its host only.
     /** An added agent's CLI being installed by the computer, or why that failed. */
     installing: z.boolean().optional().catch(undefined),
     installError: z.string().max(500).optional().catch(undefined),
@@ -132,6 +119,7 @@ export const localRuntimeStatusSchema = z.object({
   /** Its own agents it lists, each removable for good; only these are reported. Without it, every CLI's default (#6501). */
   agentInventory: z.array(z.string()).optional(),
   agentReset: z.boolean().optional(),
+  customProviders: z.array(z.string().max(50)).max(20).optional().catch(undefined), // Takes `setCustomProvider`.
   instances: z
     .array(localAgentInstanceStatusSchema)
     .max(100)
@@ -155,6 +143,8 @@ export const localRuntimeStatusSchema = z.object({
   localBrowser: z.boolean().optional(),
   /** This computer's Desktop streams a dock browser tab to its owner's phone. */
   localBrowserView: z.boolean().optional(),
+  /** It opens and seals the tool calls of an end-to-end encrypted team's conversations. */
+  sealedTools: z.boolean().optional(),
   /** This computer opens a conversation's desktop on request (`method: 'desktop'`), or its own screen (#5321), and serves it over WebRTC (`webrtc`, #7476). */
   desktopOpen: z.boolean().optional(),
   ownScreen: z.boolean().optional(),
@@ -178,6 +168,7 @@ export const localRuntimeStatusSchema = z.object({
     .object({ enabled: z.boolean(), stopDocker: z.boolean() })
     .optional()
     .catch(undefined),
+  customAgentRemote: z.boolean().optional().catch(undefined), // Its owner allows `setCustomAgent`.
   /** Desktops this computer runs for conversations (a Box: its one X display; a Mac: its screen, :0), once per session using it. */
   desktops: z
     .array(
@@ -188,21 +179,22 @@ export const localRuntimeStatusSchema = z.object({
     )
     .max(64)
     .optional(),
-  agents: z.object({
-    'claude-code': localAgentStatusSchema.optional(),
-    codex: localAgentStatusSchema.optional(),
-    grok: localAgentStatusSchema.optional(),
-    antigravity: localAgentStatusSchema.optional(),
-    opencode: localAgentStatusSchema.optional(),
-    dsh: localAgentStatusSchema.optional(),
-    hermes: localAgentStatusSchema.optional(),
-    pi: localAgentStatusSchema.optional(),
-    cursor: localAgentStatusSchema.optional(),
-    codebuddy: localAgentStatusSchema.optional(),
-    minimax: localAgentStatusSchema.optional(),
-    custom: localAgentStatusSchema.optional(),
-  }),
+  // One optional status per agent a computer can run.
+  agents: z.object(
+    Object.fromEntries(
+      LOCAL_AGENT_PROVIDERS.map((provider) => [provider, localAgentStatusSchema.optional()]),
+    ) as Record<LocalAgentProvider, z.ZodOptional<typeof localAgentStatusSchema>>,
+  ),
   backendUrl: z.string().url().max(500).optional(),
+  /** Why one of the computer's own agents is missing from `agents`. Never fatal. */
+  agentErrors: z
+    .object(
+      Object.fromEntries(
+        LOCAL_AGENT_PROVIDERS.map((provider) => [provider, z.string().max(500).optional()]),
+      ) as Record<LocalAgentProvider, z.ZodOptional<z.ZodString>>,
+    )
+    .optional()
+    .catch(undefined),
 })
 
 export type LocalRuntimeStatus = z.infer<typeof localRuntimeStatusSchema>
@@ -245,14 +237,20 @@ export type BackendFrame =
       purpose: TunnelPurpose
       provider?: LocalAgentProvider
       instanceId?: string
+      teamId: string
       /** The computer may send this stream's bytes in binary frames (`parseFrame`); an older one ignores it. */
       binary?: true
+      /** The encrypted conversation this tool call is sealed for. */
+      e2e?: EncryptedTurn
     }
   | { t: 'data'; s: string; d: string }
   | { t: 'close'; s: string; reason?: string }
   /** `every`: the heartbeat in ms, from which the computer derives its own idle timeout. */
   | { t: 'ping'; every: number }
   | { t: 'metrics'; leaseMs: number }
+
+/** The close reason on a stream whose person just lost the computer. */
+export const ACCESS_REMOVED_REASON = 'Your access to this computer was removed'
 
 /** Any replica → the replica holding the device's tunnel. */
 export type HolderMessage =
@@ -266,6 +264,7 @@ export type HolderMessage =
       purpose: TunnelPurpose
       provider?: LocalAgentProvider
       instanceId?: string
+      e2e?: EncryptedTurn
     }
   /** `conn` names the tunnel the stream opened on; a replica from before it was added sends none. */
   | { t: 'data'; s: string; d: string; conn?: string }

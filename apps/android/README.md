@@ -50,8 +50,9 @@ Play app signing and CI upload keys remain separate from this development key.
 
 The app follows the system language, using the eight languages Desktop ships
 (`zh-rTW`, `zh-rCN`, `ja`, `ko`, `th`, `in` for Indonesian, `es`, `fr`) with English as
-the fallback. Android 13 and later list them in the app's language setting; there
-is no in-app picker.
+the fallback. Android 13 and later list them in the app's language setting.
+People can also pick one on the welcome screen or in Account → Language; both set
+that same setting.
 
 Put user-facing text in `res/values/strings_<area>.xml` and read it with
 `stringResource` in Compose. Code outside Compose, such as a store's error
@@ -192,6 +193,11 @@ switches to the authorized workspace. It never submits a message or approves a
 computer permission from a link. Invalid links are ignored. Inaccessible destinations show
 a generic unavailable/access-denied state without displaying another account's data.
 
+A Board link, `https://nuphos.ai/teams/{teamId}/boards/{boardId}`, opens that Board
+when it is tapped in a chat or handed over by the website as `nuphos://open`. Its
+query and fragment are ignored. The app does not claim Board addresses from other
+apps.
+
 The website verification endpoint is maintained by `zeabur/nuphos-landingpage`.
 Its approved certificate list must match the actual installed APK signer; the
 Play app-signing certificate is distinct from the upload certificate. An empty
@@ -217,8 +223,9 @@ a personal phone for these tests.
 
 JVM tests use synthetic inputs and intercepted HTTP responses. They do not need
 an account or a live server. CI runs Python runner tests and JVM tests, checks
-Android lint, and builds both APKs. CI does not execute device instrumentation
-or live-account acceptance tests.
+Android lint, and builds both APKs. On pull requests that change Android, and in
+the nightly run, CI also runs the device fixture tests on a disposable emulator;
+the merge queue does not. CI does not run live-account acceptance tests.
 
 Device fixture tests use synthetic data and request interceptors. Run them on a
 clean emulator or a dedicated test device; instrumentation can replace app
@@ -473,13 +480,12 @@ isolated package restriction and optionally `-e refreshEvidence true` for captur
 
 ### Native email sign-in fixture
 
-Email codes create accounts only after verification. The optional password control
-uses the same email code to set or reset a password. Existing Google and password
-sign-in remain available. The backend owns code validity and rate limits; the UI
-shows its 60-second resend cooldown and 10-minute expiry. Cancellation invalidates
-local results; an already accepted reset cannot be undone by canceling the UI.
-Only email and non-secret delivery progress survive saved-state restoration;
-codes and passwords must be entered again. Nothing sends automatically on restore.
+Email codes create accounts only after verification. They sign in; the app does
+not set or reset passwords. Existing Google and password sign-in remain available.
+The backend owns code validity and rate limits; the UI shows its 60-second resend
+cooldown and 10-minute expiry. Cancellation invalidates local results. Only email
+and non-secret delivery progress survive saved-state restoration; codes and
+passwords must be entered again. Nothing sends automatically on restore.
 
 `AccountApiTest` covers unauthenticated wire contracts and invalid responses.
 `EmailLoginFixtureDeviceTest` uses synthetic Compose content and an injected
@@ -655,6 +661,14 @@ The driver force-stops only the named persistence receiver/sender, checks they
 have no process, requires a new recorded PID per phase, and stops on the first
 failed instrumentation result. It does not install, uninstall, clear app data,
 change accessibility settings, or start a real backend message.
+
+### Leftover attachment copies
+
+`LeftoverAttachmentsProcessDeviceTest` checks that attachment copies left by a
+killed process are gone at the next start and that the kept chat still opens. Run
+it on a disposable emulator with no account signed in, one phase per
+instrumentation invocation: `-e leftoverAttachmentsPhase leave`, then `next`.
+`leave` ends by killing the app, so its result is `Process crashed`.
 
 ### Conversation row actions fixture
 

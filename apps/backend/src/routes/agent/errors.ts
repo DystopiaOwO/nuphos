@@ -9,6 +9,8 @@ import {
   RUNTIME_USAGE_EXHAUSTED_CODE,
   runtimeUsageExhaustedMessage,
   sanitizeUpstreamErrorText,
+  shownErrorText,
+  subscriptionRenewUrl,
 } from '@/lib/claude-code-preview/openab-acp-errors'
 import { plainTurnFailure } from '@/lib/claude-code-preview/plain-failure'
 import { runtimeFailure } from '@/lib/claude-code-preview/runtime-failure'
@@ -115,7 +117,7 @@ function rawAgentStreamError(error: unknown): string {
 }
 
 export function formatAgentStreamError(error: unknown): string {
-  return sanitizeUpstreamErrorText(rawAgentStreamError(error))
+  return shownErrorText(rawAgentStreamError(error))
 }
 
 export function formatAgentStreamErrorForRequest(
@@ -168,11 +170,14 @@ export function agentStreamErrorFrame(
     ...extras,
   }
   const code = agentStreamErrorCode(error, details)
+  // A lapsed Claude plan is renewed there; signing in again with the same account does not help.
+  const renewUrl = subscriptionRenewUrl(error)
 
   return {
     type: 'error',
     errorText: formatAgentStreamError(error),
     ...(code ? { errorCode: code } : {}),
+    ...(renewUrl ? { renewUrl } : {}),
     ...(typeof details.error_name === 'string' ? { errorName: details.error_name } : {}),
     ...(typeof details.error_status === 'number' ? { errorStatus: details.error_status } : {}),
     requestId: trace?.requestId,

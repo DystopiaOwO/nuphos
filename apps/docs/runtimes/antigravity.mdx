@@ -36,8 +36,8 @@ irm https://antigravity.google/cli/install.ps1 | iex
 
 Nuphos checks every folder in your `PATH`, then falls back to these folders:
 
-- **macOS and Linux:** `~/.local/bin` (default for `install.sh`), `~/.claude/local`, `~/.grok/bin`, `~/.opencode/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`.
-- **Windows:** `%USERPROFILE%\.local\bin`, `%USERPROFILE%\.grok\bin`, `%LOCALAPPDATA%\agy\bin` (default for `install.ps1`), `%APPDATA%\npm`, `%LOCALAPPDATA%\Microsoft\WinGet\Links`, and `%LOCALAPPDATA%\Microsoft\WindowsApps`.
+- **macOS and Linux:** `~/.local/bin` (default for `install.sh`), `~/.claude/local`, `~/.grok/bin`, `~/.opencode/bin`, bun's global bin (`$BUN_INSTALL/bin`, by default `~/.bun/bin`), `/opt/homebrew/bin`, and `/usr/local/bin`.
+- **Windows:** `%USERPROFILE%\.local\bin`, `%USERPROFILE%\.grok\bin`, `%LOCALAPPDATA%\agy\bin` (default for `install.ps1`), `%APPDATA%\npm`, bun's global bin (`%BUN_INSTALL%\bin`, by default `%USERPROFILE%\.bun\bin`), `%LOCALAPPDATA%\Microsoft\WinGet\Links`, and `%LOCALAPPDATA%\Microsoft\WindowsApps`.
 
 If `agy` is not found in any of those folders, Antigravity shows **Install this runtime to get started**. If you installed `agy` somewhere else, choose **Locate…** next to Antigravity under **Not installed** during setup and pick the `agy` binary — Nuphos remembers the path across restarts. When `agy` is installed but not signed in, it shows **Sign in to use your subscription**; if Nuphos lists `agy` under **Installed** but cannot tell whether it is signed in, choose **Check again** or **Sign in**.
 
@@ -63,7 +63,7 @@ The **Google account** flow runs `agy acp --login`, which only allows `accounts.
 
 <Steps>
   <Step title="Open the Antigravity sign-in">
-    In the Nuphos desktop app, open **Settings** → **Computers**, find the computer card, and either click **+** → **Sign in to Antigravity** (or **Antigravity** if not added yet) or select the dimmed Antigravity tile and click **Sign in**.
+    In the Nuphos desktop app, open **Settings** → **Computers**, find the computer card, and either click **+** → **Sign in to Antigravity** (or **Antigravity** if not added yet) or open the card's runtimes list, select Antigravity and click **Sign in**.
   </Step>
   <Step title="Open Google in your browser">
     Choose **Google account**, then click **Open Google**. Nuphos does not open the browser automatically until you click this button.
@@ -155,8 +155,8 @@ You'll know it worked when adding a new runtime shows **Antigravity runtime adde
 
 Google AI Studio API keys give Antigravity access to **Gemini models only** (Claude models are not available via AI Studio API keys). Antigravity reads `GEMINI_API_KEY` — not `GOOGLE_API_KEY`.
 
-- **From any client (Desktop, iPhone, iPad, or Android) on any online computer:** Open **Sign in** (or **Sign in to Antigravity**), choose **Gemini API key**, then pick **Google Gemini API** or **A gateway that serves it** (entering your gateway's **Base URL**) and paste your key.
-- **Via Desktop Custom provider:** Select the Antigravity runtime in **Settings** → **Computers**, click **Set up** under **Custom provider** (or pick **Provider** when adding a new runtime), choose **Custom endpoint**, set **Base URL** (must use `https://`, or `http://` for `localhost` only — for Google directly, `https://generativelanguage.googleapis.com`), paste your key, and click **Test connection** → **Save**.
+- **From any client (Desktop, iPhone, iPad, or Android) on any online computer:** Open **Sign in** (or **Sign in to Antigravity**), choose **Gemini API key**, then pick **Google Gemini API** or **A gateway that serves it** (entering your gateway's **Base URL**) and paste your key. The sign-in check does not follow redirects, so enter the URL your gateway answers at.
+- **Via Desktop Custom provider:** Select the Antigravity runtime in **Settings** → **Computers**, click **Set up** under **Custom provider** (or pick **Provider** when adding a new runtime), choose **Custom endpoint**, set **Base URL** (must use `https://`, or `http://` for `localhost` only — for Google directly, `https://generativelanguage.googleapis.com`), paste your key, and click **Test connection** → **Save**. The test follows a redirect only within the same host and port, so enter the URL your provider answers at.
 
 <Note>
   In the Nuphos desktop app, a `GEMINI_API_KEY` set in your shell is not passed to Antigravity — configure the key through **Sign in** or **Custom provider**. Signing in with a Google account later does **not** clear a Desktop **Custom provider**; click **Remove** under **Custom provider** if you want to switch back to Google sign-in.
@@ -230,6 +230,7 @@ docker exec -it <container> env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy
 - **Model selection:** Choose the model in the Task message box (or in **Bot details** → **Runtime** for a Bot).
 - **Usage display in Nuphos:**
   - **Personal Pro / Ultra:** Shows 5-hour and weekly usage in Nuphos (**Personal Free / Plus:** weekly usage only).
+  - **Two model families:** Gemini models and Claude / GPT models are metered separately. In the desktop app, the message box shows the usage of the model you picked, and the runtime list shows the family with the most left, so one used-up family does not hide the other.
   - **Google Workspace Team / PAYG:** Does not use consumer 5-hour/weekly buckets, so usage shows as unknown in Nuphos. Check usage in `gemini.admin.google.com` or by running `agy /usage`.
   - **Gemini Enterprise Standard / Plus:** Uses a pooled 7-day rolling quota shared across licensed seats (includes **Gemini 4 Argon** in Google Cloud console mode).
   - **Gemini Enterprise PAYG**, **Gemini API key**, and **Google Cloud (Gemini Platform API):** Usage shows as unknown in Nuphos.

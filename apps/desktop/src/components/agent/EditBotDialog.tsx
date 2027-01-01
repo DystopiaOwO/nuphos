@@ -19,9 +19,8 @@ import { queryKeys } from '../../lib/query/keys'
 import { saveBotIdentity } from '../../lib/saveBotIdentity'
 import { uploadBotAvatar } from '../../lib/uploadBotAvatar'
 import { SubHeader } from '../../views/settings/shared'
-import { listedConversation } from '../channels/channelShared'
 import { Modal } from '../Modal'
-import { setChatInstructions } from '../sidebar/agentSessions'
+import { setChatInstructions, useAgentSessions } from '../sidebar/agentSessions'
 import { Button } from '../ui/button'
 import { toast } from '../ui/toast'
 
@@ -29,8 +28,6 @@ import { AdvancedPage, GeneralPage } from './EditBotPages'
 import { useBotPersona } from './useBotPersona'
 import { useTeamDirectory } from './useTeamDirectory'
 import { usePickableBotFaces } from './usePickableBotFaces'
-
-import type { RuntimeControl } from './panel/RuntimeSelector'
 
 const PAGES = [
   { id: 'general', label: () => t('General') },
@@ -103,7 +100,6 @@ export function EditBotDialog({
   title,
   onClose,
   onEditTrigger,
-  runtime,
 }: {
   sessionId: string
   teamId: string
@@ -111,8 +107,6 @@ export function EditBotDialog({
   onClose: () => void
   /** Starts this message in the Bot's chat; without one, Trigger rows offer no Edit. */
   onEditTrigger?: (message: string) => void
-  /** The owner's control of the Bot's runtime; without one, the General page has no Runtime. */
-  runtime?: RuntimeControl
 }) {
   const formId = useId()
   const currentAvatar = useAgentAvatarPick(sessionId)
@@ -122,16 +116,20 @@ export function EditBotDialog({
   )
   const [savedBackground] = useState(() => botAvatarBackground(agentAvatarBackground(sessionId)))
   const [background, setBackground] = useState(savedBackground)
-  const faces = usePickableBotFaces(teamId, [currentAvatar])
+  // A photo is no face, so it gets no tile in the character grid.
+  const faces = usePickableBotFaces(teamId, [
+    trustedAvatarURL(currentAvatar) ? null : currentAvatar,
+  ])
   const [draft, setDraft] = useState(title)
-  const [savedInstructions] = useState(
-    () => listedConversation(teamId, sessionId)?.instructions ?? '',
-  )
-  const [instructions, setInstructions] = useState(savedInstructions)
-  const personality = useBotPersona(teamId, page === 'general', instructions, setInstructions)
+  // Listed, not copied on open: a row read before the last write catches up with the next listing.
+  const savedInstructions =
+    useAgentSessions(teamId).data?.find((row) => row.sessionId === sessionId)?.instructions ?? ''
+  const [editedInstructions, setInstructions] = useState<string | null>(null)
+  const instructions = editedInstructions ?? savedInstructions
+  const personality = useBotPersona(teamId, page === 'advanced', instructions, setInstructions)
   // Whether teammates may add this Bot to their chats, as the team directory has it for its owner.
   const viewerId = useCurrentUser()?.id
-  const directory = useTeamDirectory(teamId)
+  const directory = useTeamDirectory(teamId, true, 'always')
   const savedPublic = directory
     ?.find((member) => member.id === viewerId)
     ?.bots.find((bot) => bot.sessionId === sessionId)?.public
@@ -193,6 +191,8 @@ export function EditBotDialog({
       description={t('Only you can edit this Bot. Saving updates its next turn.')}
       width={720}
       headerDivider
+      // A stray click beside the dialog must not drop unsaved instructions.
+      closeOnBackdrop={false}
       onClose={onClose}
       footer={
         <div className="flex items-center justify-end gap-2 px-5 py-3">
@@ -235,17 +235,11 @@ export function EditBotDialog({
                 background={background}
                 onBackgroundChange={setBackground}
                 faces={faces}
+                saving={saving}
                 photo={trustedAvatarURL(currentAvatar)}
                 onUpload={uploader(sessionId, teamId, () => setAvatar(undefined))}
                 isPublic={isPublic}
                 onPublicChange={setPublicDraft}
-                runtime={runtime}
-                persona={{
-                  value: personality.persona,
-                  onChange: (next) => void personality.choose(next),
-                  overBy: personality.overBy,
-                  busy: personality.busy,
-                }}
               />
             ) : (
               <AdvancedPage
@@ -254,6 +248,12 @@ export function EditBotDialog({
                 name={title}
                 instructions={instructions}
                 onInstructionsChange={setInstructions}
+                persona={{
+                  value: personality.persona,
+                  onChange: (next) => void personality.choose(next),
+                  overBy: personality.overBy,
+                  busy: personality.busy,
+                }}
                 onEditTrigger={
                   onEditTrigger &&
                   ((message) => {

@@ -4,6 +4,8 @@ import { bodyLimit } from 'hono/body-limit'
 import { config } from '@/config'
 import { teamVcpuLimit } from '@/lib/agent/devices/box-instabox-limit'
 import { AppError } from '@/lib/errors'
+import { logEvent } from '@/lib/observability'
+import { createRouter } from '@/routes/registry/router'
 
 import type { TeamAuthVariables } from '@/middleware/auth'
 
@@ -16,7 +18,10 @@ const MAX_AUDIO_BYTES = 25 * 1024 * 1024
  * without one is refused; a deployment with no billing service has no plans
  * and lets every team use it.
  */
-export const voiceTranscriptionsRoutes = new Hono<{ Variables: TeamAuthVariables }>()
+const router = createRouter(
+  '/teams/:teamId/voice-transcriptions',
+  new Hono<{ Variables: TeamAuthVariables }>(),
+)
 
 /** Refuses a team that cannot use voice input, as both routes answer it. */
 async function assertVoiceAccess(teamId: string) {
@@ -32,15 +37,24 @@ async function assertVoiceAccess(teamId: string) {
   }
 }
 
+/** Never the error message: OpenAI can quote part of the key in it. */
+function logUpstreamFailure(status?: number, error?: { type?: unknown; code?: unknown }) {
+  logEvent('error', 'voice.transcription.upstream_failed', {
+    upstreamStatus: status,
+    upstreamErrorType: error?.type,
+    upstreamErrorCode: error?.code,
+  })
+}
+
 // Asked before recording, so an app does not record a take the team cannot send.
-voiceTranscriptionsRoutes.get('/access', async (c) => {
+router.handle('teams.voiceTranscriptions.access.list', async (c) => {
   await assertVoiceAccess(c.get('teamId'))
 
   return c.body(null, 204)
 })
 
-voiceTranscriptionsRoutes.post(
-  '/',
+router.handle(
+  'teams.voiceTranscriptions.create',
   bodyLimit({
     maxSize: MAX_AUDIO_BYTES + 64 * 1024,
     onError: () => {
@@ -69,9 +83,11 @@ voiceTranscriptionsRoutes.post(
     const reply = (await res?.json().catch(() => null)) as {
       text?: unknown
       languages?: { code?: unknown }[]
+      error?: { type?: unknown; code?: unknown }
     } | null
 
     if (!res?.ok || typeof reply?.text !== 'string') {
+      logUpstreamFailure(res?.status, reply?.error)
       throw new AppError(503, 'transcription_failed', "The recording couldn't be transcribed.")
     }
 
@@ -81,3 +97,5 @@ voiceTranscriptionsRoutes.post(
     return c.json({ text: reply.text, language: code === 'zh' ? 'chinese' : null })
   },
 )
+
+export const voiceTranscriptionsRoutes = router.mount()

@@ -1,20 +1,14 @@
 // `nuphos agent`: local agents on Node beside the staged openab, without Electron.
 
-import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+
+import { setGlobalDispatcher } from 'undici'
 
 import { callJson, setTokenSource } from '../../agent/http.ts'
 import { apiUrl } from '../../api-endpoint.ts'
 import { dialBackend } from '../../backend-socket.ts'
 import { CLIENT_VERSION_HEADER, CLIENT_VERSION_VALUE } from '../../client-version.ts'
-import {
-  defaultDeviceLabel,
-  machineModel,
-  parseDeviceIdentity,
-  readMachineKey,
-  stableDeviceId,
-} from '../device-identity-core.ts'
+import { machineModel } from '../device-identity-core.ts'
 import { readDeviceMetrics } from '../device-metrics.ts'
 
 import { readAgentUsage } from './agent-cli-usage.ts'
@@ -27,6 +21,8 @@ import { cliAutoUpdate } from './cli-auto-update.ts'
 import { cliBrowser } from './cli-browser.ts'
 import { readCliCache, writeCliCache } from './cli-cache.ts'
 import { findBrowser } from './cli-chromium.ts'
+import { cliCustomAgent } from './cli-custom-agent.ts'
+import { cliDeviceIdentity } from './cli-device-identity.ts'
 import {
   cliSessionToken,
   formatRuntimeSummary,
@@ -34,13 +30,17 @@ import {
   readCliConfig,
   watchRefreshTargets,
 } from './cli-host-session.ts'
+import { fileProviderKeys } from './cli-provider-keys.ts'
 import { signInClaude } from './cli-sign-in.ts'
 import { cliTeamKeys } from './cli-team-keys.ts'
 import { readBundle } from './config.ts'
 import { LocalRuntimeController } from './controller.ts'
 import { localToolStreams } from './cua-stream.ts'
+import { withCustomAgentLaunch, withCustomAgentStatus } from './custom-agent.ts'
+import { localProviders, withProviderKey, withProviderStatus } from './custom-provider-local.ts'
 import { enableDesktopPool, watchDesktops } from './desktop-pool.ts'
 import { deviceCredentialFor, exitRevoked, ownsMachine, tunnelUrlFor } from './device-credential.ts'
+import { envProxy } from './env-proxy.ts'
 import { withHostProvider } from './host-provider.ts'
 import { cliMacScreenHost, enableMacScreen, macScreenDeps } from './mac-screen.ts'
 import { hostMemoryProtection } from './memory-protection.ts'
@@ -53,10 +53,12 @@ import { runtimeSockets } from './runtime-socket.ts'
 import { RuntimeTunnelClient } from './tunnel-client.ts'
 import { agentHostDeps } from './vault-token.ts'
 
-import type { DeviceIdentity } from '../device-identity-core.ts'
 import type { Instances } from './app-update-request.ts'
 import type { LocalRuntimeTunnelStatus } from './tunnel-protocol.ts'
 
+const proxy = envProxy(process.env)
+
+if (proxy) setGlobalDispatcher(proxy) // Before the join, the host's first call to the backend.
 const bundleRoot = process.env.NUPHOS_LOCAL_RUNTIME_DIR ?? path.dirname(process.argv[1] ?? '.')
 const dataDir = process.env.NUPHOS_AGENT_HOME ?? ''
 
@@ -65,30 +67,7 @@ if (!dataDir) {
   process.exit(1)
 }
 
-function deviceIdentity(): DeviceIdentity {
-  const file = path.join(dataDir, 'device-identity.json')
-
-  try {
-    const saved = parseDeviceIdentity(readFileSync(file, 'utf8'))
-
-    if (saved) return saved
-  } catch {
-    // None yet.
-  }
-  const key = readMachineKey()
-  const identity = {
-    deviceId: key ? stableDeviceId(key, 'cli') : randomUUID(),
-    label: defaultDeviceLabel(),
-    createdAt: new Date().toISOString(),
-  }
-
-  mkdirSync(dataDir, { recursive: true })
-  writeFileSync(file, JSON.stringify(identity), { mode: 0o600 })
-
-  return identity
-}
-
-const device = deviceIdentity()
+const device = cliDeviceIdentity(dataDir)
 const bundle = () => readBundle(bundleRoot)
 const log = (message: string, data?: Record<string, unknown>) => {
   if (process.env.NUPHOS_DEBUG) console.error(`[agent] ${message}`, data ?? '')
@@ -106,9 +85,9 @@ const currentToken = () => cliSessionToken(readCliConfig(), launch)
 
 setTokenSource(() => Promise.resolve(currentToken())) // API calls go out with the session.
 // e2e stands a fake Mac screen host in here (scripts/e2e/fake-mac-screen-host.mjs), on any computer.
-const e2eMacScreenHost = process.env.NUPHOS_E2E_MAC_SCREEN_HOST
+const screenPlatform = process.env.NUPHOS_E2E_MAC_SCREEN_HOST ? 'darwin' : process.platform
 // A Linux computer with Xvnc, XFCE and open-computer-use gives its sessions one desktop (see desktop-session.mjs).
-const desktopPool = e2eMacScreenHost ? null : enableDesktopPool(bundleRoot, dataDir)
+const desktopPool = screenPlatform === 'darwin' ? null : enableDesktopPool(bundleRoot, dataDir)
 const desktopWrapper = path.join(bundleRoot, 'desktop-session.mjs')
 
 if (desktopPool) console.log('Sessions share this computer’s desktop.')
@@ -141,6 +120,14 @@ if (!bundle()) {
   process.exit(1)
 }
 
+// A provider someone saves for an agent here, from another device: this host has no settings of its own.
+const providerKeys = fileProviderKeys(dataDir)
+const providers = localProviders(
+  () => dataDir,
+  providerKeys,
+  () => controller,
+)
+
 const deps: ConstructorParameters<typeof LocalRuntimeController>[0] = {
   bundle,
   ownsMachine: ownsMachine(deviceCredential),
@@ -148,7 +135,7 @@ const deps: ConstructorParameters<typeof LocalRuntimeController>[0] = {
   nodeExecPath: process.execPath,
   backendUrl: apiUrl(),
   ...agentHostDeps(deviceCredential),
-  probeCli: probeAgentCli,
+  probeCli: withCustomAgentStatus(withProviderStatus(probeAgentCli, providerKeys)),
   readUsage: readAgentUsage,
   readCliCache: (userId) => readCliCache(dataDir, userId),
   writeCliCache: (userId, cli) => writeCliCache(dataDir, userId, cli),
@@ -164,10 +151,13 @@ const deps: ConstructorParameters<typeof LocalRuntimeController>[0] = {
       allowLocalExec: true,
     })
   },
-  createProcess: () => new OpenabProcess(),
-  probeModels: bundledModelProbe(bundle),
+  createProcess: () => withCustomAgentLaunch(withProviderKey(new OpenabProcess(), providerKeys)),
+  probeModels: bundledModelProbe(bundle, providerKeys),
+  providerKeys,
   createTunnel: withE2eStagedUpdate(stop, (runtime, runtimeStatus, onChange, runtimeInstances) => {
-    const [agentStatus, agentInstances] = agentUpdates.wrap(runtimeStatus, runtimeInstances)
+    const [agentStatus, agentInstances] = agentUpdates.wrap(
+      ...customAgent.wrap(...providers.tunnel(runtimeStatus, runtimeInstances)),
+    )
     const [autoStatus, autoInstances] = autoUpdate.wrap(agentStatus, agentInstances)
     const [status, instances] = memoryGuard.wrap(runtime, runtimeStatus, autoStatus, autoInstances)
 
@@ -185,10 +175,10 @@ const deps: ConstructorParameters<typeof LocalRuntimeController>[0] = {
           [CLIENT_VERSION_HEADER]: CLIENT_VERSION_VALUE,
         }
 
-        // A 404 is a computer removed while its tunnel was down; one removed while it is up
-        // hears 4003. Either way it stops, rather than dialing into 404s forever (#7462).
+        // A 404, or for a device credential a 401, is a computer removed while its tunnel was
+        // down; one removed while it is up hears 4003. Either way it stops (#7462).
         return dialBackend(tunnelUrlFor(apiUrl(), deviceId, reclaim), headers, (refused) => {
-          if (refused === 404) removed()
+          if (refused === 404 || (deviceCredential && refused === 401)) removed()
         })
       },
       onRevoked: removed,
@@ -196,7 +186,7 @@ const deps: ConstructorParameters<typeof LocalRuntimeController>[0] = {
       ...localToolStreams(bundleRoot),
       ...cliBrowser(dataDir, findBrowser(), desktopPool),
       // An encrypted team's turns open with the team key this computer was approved for.
-      connectRuntime: runtimeSockets(cliTeamKeys(cli), runtime),
+      ...runtimeSockets(cliTeamKeys(cli), dataDir, () => deviceId, runtime),
       status,
       onChange: (connected, superseded, revoked) => {
         onChange(connected, superseded, revoked)
@@ -224,19 +214,16 @@ const sendStatus = () => tunnel?.sendStatus()
 // A desktop appearing or going changes the status; the pool directory says when.
 if (desktopPool) watchDesktops(desktopPool, sendStatus)
 // A Mac, or Linux on X11 with no desktop pool, shows its own screen (mac-screen.ts).
-const macScreen = enableMacScreen(
-  dataDir,
-  sendStatus,
-  e2eMacScreenHost ? 'darwin' : process.platform,
-)
+const macScreen = enableMacScreen(dataDir, sendStatus, screenPlatform)
 const macScreenHost = cliMacScreenHost(bundleRoot, () => owner)
 // A desktop pool's screens go over WebRTC once rtc-host has OpenH264 (rtc-host.ts).
 const poolPeers = desktopPool
   ? pixelPeers(path.join(bundleRoot, 'rtc-host'), path.join(dataDir, 'openh264'), sendStatus)
   : () => undefined
-// Keeps this computer's Nuphos current when idle (cli-auto-update.ts) and an agent CLI on request.
-const autoUpdate = cliAutoUpdate(apiUrl, sendStatus)
+// Keeps this computer's Nuphos and agent CLIs current when idle, and updates a CLI on request.
 const agentUpdates = npmAgentUpdate(deps.userEnv, () => controller, sendStatus)
+const customAgent = cliCustomAgent(dataDir, () => controller, sendStatus)
+const autoUpdate = cliAutoUpdate(apiUrl, sendStatus, agentUpdates.updateOutdated)
 const memoryGuard = hostMemoryProtection(() => dataDir, sendStatus, { log })
 
 /** The tunnel's desktops, whose holders ride along with the agents' status. */
@@ -282,7 +269,7 @@ let refreshing = false
 
 setInterval(() => {
   if (stopping || refreshing) return
-  const { providers, instanceIds } = watchRefreshTargets(controller.state())
+  const { providers, instanceIds } = watchRefreshTargets(controller.state(), process.env)
 
   if (!providers.length && !instanceIds.length) return
   refreshing = true

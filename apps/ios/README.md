@@ -11,6 +11,16 @@ build needs the network. Without the framework (visionOS) the desktop stays on i
 
 The iPhone target embeds the [watchOS companion](WatchDevelopment/README.md). On iPhone, open Account → Apple Watch to enable sync. Choose the conversation on the paired watch.
 
+## CarPlay voice conversations
+
+The iPhone app uses Apple's [voice-based conversational category](https://developer.apple.com/documentation/carplay/voice-based-conversation) on iOS 26.4 and later. A communication profile for Siri messaging does not grant microphone access for this feature. Request the voice capability for the existing iOS App ID and issue a new provisioning profile before enabling it. No separate iOS app, call service or server flag is needed.
+
+The iOS release job runs `python3 scripts/configure-carplay.py <decoded-profile.plist>` in a fresh checkout before archiving. It adds the voice entitlement, CarPlay scene and background audio only to the phone app when that profile includes the grant. With an older profile, the original phone settings stay intact. For development use a disposable checkout and the decoded matching development profile. For a voice-enabled archive pass `NUPHOS_GENERATE_SCENE_MANIFEST=NO` to xcodebuild to retain the custom scene. Keep provisioning files outside the repository. Check `python3 tests/carplay-profile.py` without signing material.
+
+Keep the current distribution profile in the release secret until a matching development build passes the checks below. After Apple approves the voice category, first capture Bots, Recent Calls, empty states, a live call and a notice in both appearances in CarPlay Simulator. Exercise starting a call from a row, ending it, disconnecting and switching teams or signing out mid-call. Then check two-way audio and echo in a parked car. Only after those checks pass, replace the release profile. The next release built with the new profile will enable CarPlay without a separate feature flag.
+
+Before distribution, verify the signed app entitlements and embedded profile, the Watch companion and regular launch without CarPlay. With the car parked, use a test team with voice minutes. Launch from the car first, grant microphone access from the phone, and explicitly select a Bot. Verify two-way speech through lock, switching apps and navigation. Check mute, hang-up, unplugging, and loss of team access. Confirm the phone does not resume capture after disconnection. Reconnect and check recents without redialing. Voice calls consume minutes and may trigger Bot actions.
+
 ## Run on a simulator
 
 ```sh
@@ -56,6 +66,8 @@ After installing a Debug simulator build, run:
 bash tests/scroll-simulator.sh booted
 ```
 
+CI runs it too, after the iOS UI tests (`.github/workflows/ios-ui.yml`).
+
 This opens an offline fixture with long Markdown answers and tests initial
 positioning, a new send, streaming growth, unchanged snapshots, and returning
 to the latest message. Initial positioning and sending are sampled each display
@@ -64,8 +76,9 @@ It also checks a locally updated asynchronous card: its measured height must
 match the allocated cell height, and the following message must sit below it.
 Step expansion is sampled for title drift, and new sends must install their
 short presentation-only arrival animation without changing the scroll geometry.
-Finally it rotates to landscape and back; on every frame no row may be
-animating, since an animated rotation draws rows over each other.
+Finally, on iPhone, it rotates to landscape and back; on every frame no row may be
+animating, since an animated rotation draws rows over each other. iPadOS refuses an
+app's request to rotate, so the iPad run skips these two cases.
 Relaunch without `-scroll-regression` to return to the signed-in app.
 
 The iOS transcript uses ChatLayout 2.5.2 and self-sizing UIKit cells hosting
@@ -143,11 +156,28 @@ text, attachment names/content, access tokens or backend URLs are recorded.
 - `login` / `logout`: fresh sign-in completion / sign-out (restore is not login).
 - `team_switched`, `agent_message_sent`, `agent_message_queued`,
   `agent_chat_started`, `agent_plan_approved`, `agent_plan_rejected`.
+- `onboarding_step_viewed`, `onboarding_step_completed`, `onboarding_step_skipped`,
+  `onboarding_step_failed`: the steps between sign-in and the first Bot. `step` is
+  `ai_consent`, `bots`, `computer`, `tools`, `notifications`, `claim`, `connect_ai`
+  or `create_bot`.
+  A view counts once per run of the consent page or the tour. Skipping covers Not
+  now, Skip, Later, the person's own computer, continuing while the computer
+  still starts (`claim`), and leaving after the first Bot failed (`create_bot`).
+  Failures add `reason`: `no_computer`, `network`, `unauthorized`
+  (401, a fresh sign-in or code is needed, or any 403 on a `NuphosAPI` read),
+  `rejected` (any other 4xx), `server_error` (5xx), `invalid_response` or `other`.
+- `onboarding_completed`: the first Bot is created.
 
 All events carry `platform` (`ios` on iPhone/iPad) and `client=nuphos-ios`;
 the SDK supplies app version/build and OS properties. Team-specific events
 carry explicit `team_id`. A send event means dispatch intent, not a completed
 agent response. A steering send is recorded only after the server accepts it.
+
+Onboarding events never carry Bot names, faces, picked tools, workspace names or
+error text. `ai_consent` is also shown to an existing account when the notice
+changes or after it withdraws permission, so start a new-account funnel at `bots`.
+Reopening an unfinished claim is a new run that starts at `claim`.
+A step can be skipped or fail more than once, so count persons, not events.
 
 For iOS DAU, count unique persons per day for `$screen`, filtered to
 `platform=ios`. The existing PostHog DAU insight is

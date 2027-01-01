@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { ObjectId } from 'mongodb'
 
 import { getConversationBySessionId, setConversationInstructionsDigest } from '@/lib/agent/db'
-import { findScopeInstructions } from '@/lib/instructions/service'
+import { findScopeInstructions, isScopeOff } from '@/lib/instructions/service'
 import { logEvent } from '@/lib/observability'
 
 import type { AgentInstruction } from '@/models'
@@ -85,9 +85,11 @@ async function renderFor(
   userId: string | null | undefined,
   pending: Promise<Conversation>,
 ): Promise<string | null> {
+  const scoped = async (scope: 'team' | 'personal', owner: string) =>
+    (await isScopeOff(teamOid, scope, owner)) ? [] : findScopeInstructions(teamOid, scope, owner)
   const [team, personal, conversation] = await Promise.all([
-    findScopeInstructions(teamOid, 'team', ''),
-    userId ? findScopeInstructions(teamOid, 'personal', userId) : Promise.resolve([]),
+    scoped('team', ''),
+    userId ? scoped('personal', userId) : Promise.resolve([]),
     pending,
   ])
 
@@ -103,8 +105,13 @@ async function renderFor(
       : null,
   )
 
-  const worker = conversation?.parentSessionId
-    ? '\n\n<nuphos_task_reporting>\nYou are a delegated Task. Keep following the original request and its permission boundaries. Use report_task to report a useful result, readiness for review, or a material blocker to your current parent; routine progress needs no notification. Ask human questions through request_user_decision, never through an agent relay. Report ready while review is pending and done only after verification.\n</nuphos_task_reporting>'
+  const parent = conversation?.parentSessionId ?? ''
+  // A Bot nested under another one speaks as itself, so only a Task is told it is its parent.
+  const self = conversation?.avatar
+    ? `Your parent conversation is threadId ${parent}.`
+    : `You are a Task: one call made by your parent conversation (threadId ${parent}), not a separate agent. When your parent is a Bot, you are that Bot, and what you post in a chat appears as its own words.`
+  const worker = parent
+    ? `\n\n<nuphos_task_reporting>\n${self} Keep following the original request and its permission boundaries. Return a useful result, readiness for review, or a material blocker with report_task, which reaches your parent: there is no chat or thread to look for. Routine progress needs no notification. Ask human questions through request_user_decision, never through an agent relay. Report ready while review is pending and done only after verification.\n</nuphos_task_reporting>`
     : ''
 
   return block || worker ? (block ?? '') + worker : null

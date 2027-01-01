@@ -19,7 +19,9 @@ import { runtimePresenceStore } from '@/lib/agent/devices/local-runtime/presence
 import { isActiveTeamMember } from '@/lib/agent/devices/store'
 import { AppError } from '@/lib/errors'
 
+import { hostRelease } from './host-release'
 import { localAgentSignIn, requireLocalAgentAccess } from './local-agent-access'
+import { signInRefusedRuntimes } from './runtime-auth-refusal'
 import { runtimeLabel } from './runtime-provider'
 import { localRuntimeKind, runtimeGone } from './runtime-refusal'
 
@@ -52,10 +54,14 @@ export type LocalRuntimeSummary = LocalAgentSignIn & {
   online: boolean
   /** Why the CLI is unusable, as reported by its existing probe. */
   probeError?: string
+  /** The custom provider the agent runs on now, by host. */
+  customProvider?: string
   /** Provider usage the computer reported, raw; normalized in runtime-quota. */
   usage?: unknown
   /** When that computer read the usage above. */
   usageAt?: string
+  /** Signed in with an API key rather than an account; never the key itself. */
+  apiKey?: true
   /** Which account's quota the agent spends, hashed by that computer; see runtime-quota-shape. */
   accountKey?: string
   /** Present when the computer is a Box Nuphos made, rather than someone's own machine. */
@@ -80,12 +86,14 @@ export type LocalRuntimeCatalogDeps = {
   access: DeviceAccessDeps
   isMember: (userId: string, teamId: string) => Promise<boolean>
   getPresence: (userId: string, deviceId: string) => Promise<LocalRuntimePresence | null>
+  signInRefused: (runtimeIds: string[]) => Promise<Set<string>>
 }
 
 const defaultDeps: LocalRuntimeCatalogDeps = {
   access: deviceAccessDeps,
   isMember: (userId, teamId) => isActiveTeamMember(userId, teamId),
   getPresence: (userId, deviceId) => runtimePresenceStore().get(userId, deviceId),
+  signInRefused: signInRefusedRuntimes,
 }
 
 /** Explicit instances never fall back to a provider's legacy default. */
@@ -98,6 +106,17 @@ export function reportedLocalAgent(
         (instance) => instance.instanceId === ref.instanceId && instance.provider === ref.provider,
       )
     : status?.agents[ref.provider]
+}
+
+/** Why a connected computer does not report this agent. */
+function absentReason(
+  status: LocalRuntimeStatus | undefined,
+  ref: Pick<LocalAgentRef, 'provider' | 'instanceId'>,
+): string {
+  return (
+    (ref.instanceId ? undefined : status?.agentErrors?.[ref.provider]) ??
+    'The agent is not running there.'
+  )
 }
 
 /**
@@ -137,19 +156,16 @@ export async function listOwnLocalRuntimes(
           registered.has(registryKey(agent)) ||
           agent.signedIn === true,
       )
+      const idOf = ({ provider, instanceId }: RegisteredAgent) =>
+        localRuntimeId({ userId: device.userId, deviceId: device.deviceId, provider, instanceId })
+      const refused = await deps.signInRefused(running.map(idOf))
 
       return Promise.all(
         running.map(async (agent): Promise<LocalRuntimeInstance> => {
           const { provider, instanceId, label } = agent
-          const id = localRuntimeId({
-            userId: device.userId,
-            deviceId: device.deviceId,
-            provider,
-            instanceId,
-          })
+          const id = idOf(agent)
           const reported = presence ? reportedLocalAgent(presence.status, agent) : undefined
-          const added =
-            instanceId && device.addedAgents?.find((entry) => entry.instanceId === instanceId)
+          const added = device.addedAgents?.find((entry) => entry.instanceId === registryKey(agent))
 
           return {
             id,
@@ -170,9 +186,22 @@ export async function listOwnLocalRuntimes(
               ...(added ? { addedBy: { userId: added.userId, at: added.at.toISOString() } } : {}),
               // Reachable right now; offline, the last report still says who is signed in.
               online: reported !== undefined,
-              ...localAgentSignIn(device, agent, reported ? reported.cli.loggedIn : agent.signedIn),
+              ...localAgentSignIn(
+                device,
+                agent,
+                reported ? reported.cli.loggedIn : agent.signedIn,
+                refused.has(id),
+              ),
               ...(reported?.cli.probeError ? { probeError: reported.cli.probeError } : {}),
+              ...(reported?.cli.customProvider
+                ? { customProvider: reported.cli.customProvider }
+                : {}),
+              // Offline with a reason: the computer is connected, the agent is not on it.
+              ...(presence?.status && !reported
+                ? { probeError: absentReason(presence.status, agent) }
+                : {}),
               ...(reported?.accountKey ? { accountKey: reported.accountKey } : {}),
+              ...(reported?.cli.loggedIn && reported.cli.apiKey ? { apiKey: true as const } : {}),
               ...(reported?.usage !== undefined
                 ? {
                     usage: reported.usage,
@@ -238,7 +267,9 @@ export async function resolveLocalRuntimeEndpoint(
     throw new AppError(
       409,
       'runtime_offline',
-      'The computer running this agent is offline. Open Nuphos on it with the local agent turned on.',
+      presence
+        ? `${label} is not available, though its computer is connected. ${absentReason(presence.status, ref)}`
+        : 'The computer running this agent is offline. Open Nuphos on it with the local agent turned on.',
       // The placement just authorized: a send to an offline computer queues for it (queueForOfflineComputer).
       { runtimeId, deviceId: ref.deviceId, runtimeLabel: label, cause: offlineCause },
     )
@@ -253,12 +284,15 @@ export async function resolveLocalRuntimeEndpoint(
       `Sign in to ${runtimeLabel(ref.provider)} from the Runtimes page before it can run conversations.`,
     )
 
+  const host = hostRelease(presence)
+
   return {
     url: localRuntimeUrl(ref, teamId, userId),
     authKey: purpose === 'transport' ? 'transport' : 'control',
     runtimeId,
     external: true,
     local: { userId: ref.userId, deviceId: ref.deviceId },
+    ...(host ? { host } : {}),
     ...(ref.provider === 'claude-code' ? {} : { provider: ref.provider }),
     ...(presence.status?.backendUrl ? { backendUrl: presence.status.backendUrl } : {}),
   }

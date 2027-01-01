@@ -1,4 +1,5 @@
 import { ownBody, withQuestionsInBody } from '@/lib/agent/tools-skilled/decision-tools'
+import { shownQuestion } from '@/lib/secrets/shown-text'
 import { queueWebhookEvents } from '@/lib/webhooks/store'
 
 import { closeInputRequest, closeInputRequestsWhere } from './closed-input-requests'
@@ -99,12 +100,13 @@ export async function addInputRequest(
   sessionId: string,
   userId: string,
   request: Omit<InputRequest, 'status'>,
+  sealed = false,
 ): Promise<void> {
-  const entry: InputRequest = { ...request, status: 'open' }
+  const words = await shownQuestion(request, sealed)
 
   await agentConversations().updateOne(
     { sessionId, userId },
-    { $push: { inputRequests: { $each: [entry] } } },
+    { $push: { inputRequests: { $each: [{ ...request, ...words, status: 'open' }] } } },
   )
   // The turn usually keeps running, so its end may come long after the question.
   queueWebhookEvents(sessionId, 'session.input_required')
@@ -115,9 +117,8 @@ export async function updateInputRequest(
   sessionId: string,
   userId: string,
   id: string,
-  patch: Partial<
-    Pick<ExplicitUserDecision, 'question' | 'body' | 'options' | 'multiSelect' | 'questions'>
-  >,
+  patch: Partial<Omit<ExplicitUserDecision, 'category' | 'files'>>,
+  sealed = false,
 ): Promise<boolean> {
   // A card with questions keeps them written out after its body, for older clients.
   if (patch.questions || patch.body !== undefined) {
@@ -134,11 +135,9 @@ export async function updateInputRequest(
         }),
       }
   }
+  const shown = { ...patch, ...(await shownQuestion(patch, sealed)), updatedAt: new Date() }
   const set = Object.fromEntries(
-    Object.entries({ ...patch, updatedAt: new Date() }).map(([field, value]) => [
-      `inputRequests.$.${field}`,
-      value,
-    ]),
+    Object.entries(shown).map(([field, value]) => [`inputRequests.$.${field}`, value]),
   )
   const result = await agentConversations().updateOne(
     { sessionId, userId, inputRequests: { $elemMatch: { id, connectorChange: null } } },

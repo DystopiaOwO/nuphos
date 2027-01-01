@@ -2,6 +2,7 @@ import type { LocalAgentProvider } from './agent-cli.ts'
 import type { AgentUpdateStatus } from './agent-update-request.ts'
 import type { AppUpdateStatus } from './app-update-request.ts'
 import type { LocalModelCatalog } from './model-probe.ts'
+import type { SealedFor } from '../../vault/computer-call.ts'
 
 export type TunnelPurpose = 'transport' | 'control'
 /** What a backend stream may ask this computer for: an agent, one of its local tools, or its agent inventory. */
@@ -25,8 +26,12 @@ export type OpenFrame = {
   purpose: StreamPurpose
   provider?: LocalAgentProvider
   instanceId?: string
+  /** The team it is opened for; an older backend never says. */
+  teamId?: string
   /** The backend takes this stream's bytes in binary frames; an older one never says so. */
   binary?: boolean
+  /** The encrypted conversation this tool call is sealed for. */
+  e2e?: SealedFor
 }
 
 export type BackendFrame =
@@ -70,6 +75,8 @@ export type LocalRuntimeTunnelStatus = {
           installed: boolean
           loggedIn: boolean | null
           apiKey?: true
+          /** The custom provider it runs on, by host (or name, one from the host's environment). */
+          customProvider?: string
           /** An added agent's CLI being installed, or why that failed. */
           installing?: true
           installError?: string
@@ -84,6 +91,8 @@ export type LocalRuntimeTunnelStatus = {
       }
     >
   >
+  /** Why one of the computer's own agents is missing from `agents`. */
+  agentErrors?: Partial<Record<LocalAgentProvider, string>>
   instances?: ({
     instanceId: string
     provider: LocalAgentProvider
@@ -101,7 +110,7 @@ export type LocalRuntimeTunnelStatus = {
   app?: AppUpdateStatus
   /** Whether this computer installs updates by itself when idle; the card sets it with `method: 'autoInstall'`. */
   autoInstall?: boolean
-  /** Present where one agent CLI updates with `method: 'agentUpdate'`: the one updating, or why the last failed. */
+  /** Present where one agent CLI updates with `method: 'agentUpdate'`: the one updating, or why updates failed. */
   agentUpdate?: AgentUpdateStatus
   /** Whether this computer reclaims memory under pressure; `method: 'memoryProtection'` sets it. */
   memoryProtection?: { enabled: boolean; stopDocker: boolean }

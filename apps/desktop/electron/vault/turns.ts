@@ -2,29 +2,34 @@
 // relays a turn without reading it: its prompt arrives sealed and is opened here for the agent,
 // and the agent's reply is sealed here before it leaves. A turn names its team and conversation
 // (`ai.nuphos/e2e`), every envelope in it must open for exactly that place, and an agent session
-// stays bound to the first conversation that named it; anything else is refused unopened.
+// stays bound to the first conversation that named it; anything else is refused unopened. Only a
+// chat's post names its own chat instead, and one that does not open there reads as unreadable.
 // Sealed text keeps its conversation, not its order: nothing stops reordering within one. What
 // the agent sends with its Nuphos tools is sealed on the way too (tools.ts).
 
-import { SEALED, envelopes, openField, sealField } from './envelope.ts'
+import { redactTokenShapesSync } from '../../../backend/src/lib/secrets/scan-sync.ts'
+
+import { SEALED, envelopes, openPost, openRuns, sealField } from './envelope.ts'
+import { ending } from './failure.ts'
 import { toolsEndpoint } from './tools.ts'
-import { chunkShape, parse, retitled, stateRetitled } from './turn-frames.ts'
-import { redactTokens, unfinishedToken } from './turn-redact.ts'
+import { chunkShape, frameSealed, parse, stateSealed, terminalAnswers } from './turn-frames.ts'
+import { ended, endsReply, heldReply, isShown } from './turn-reply.ts'
+import { at, openOne, sealer } from './turn-seal.ts'
 
 import type { SocketEvent, SocketLike } from '../main/local-runtime/tunnel-streams.ts'
-import type { Place } from './envelope.ts'
+import type { SealedTeams } from './sealed-teams.ts'
 import type { Rpc } from './turn-frames.ts'
 
 export type Keys = (teamId: string, version?: number) => Promise<Map<number, Buffer>>
 /** A turn's conversation and key, with the conversation above it when the session is a Task's. */
-type Bound = {
+export type Bound = {
   teamId: string
   conversationId: string
   version: number
   key: Buffer
+  keys: Map<number, Buffer>
   parentId?: unknown
 }
-type Held = { message: Rpc; text: string; shape: string; bound: Bound }
 /**
  * Agent sessions bound to their conversation, and each steer's text blocks as they came, by
  * steer id, so the runtime's echo of a steer goes back sealed with the names it was sent with.
@@ -36,16 +41,8 @@ type Turns = {
   tools: ReturnType<typeof toolsEndpoint>
 }
 
-const COALESCE_MS = 100
 /** Requests whose answer is a runtime state, which names the session's tools. */
 const STATE = new Set(['_openab/session/state', '_openab/session/requests'])
-
-const at = ({ teamId, conversationId }: Bound): Place => ({
-  teamId,
-  kind: 'message',
-  recordId: conversationId,
-  field: 'text',
-})
 
 /**
  * Every envelope in the prompt's text blocks opened for `bound`'s conversation; throws otherwise.
@@ -70,25 +67,20 @@ function opened(
     const { type, text } = (block ?? {}) as { type?: unknown; text?: unknown }
 
     if (type !== 'text' || typeof text !== 'string') return block
-    const open = text.replace(SEALED, (run) =>
-      envelopes(run)
+    const open = openRuns(text, (run, chatId, quoted) => {
+      if (chatId) return openPost(keys, bound.teamId, chatId, run)
+      const plain = envelopes(run)
         .map((one) => openOne(key, bound, one))
-        .join(''),
-    )
+        .join('')
+
+      // What an earlier tool call was given stands in the prompt as JSON.
+      return quoted ? JSON.stringify(plain).slice(1, -1) : plain
+    })
 
     sealed?.set(open, text)
 
     return { ...(block as object), text: open }
   })
-}
-
-function openOne(key: (version: number) => Buffer, bound: Bound, one: string) {
-  try {
-    return openField(key, at(bound), one)
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('team key')) throw error
-    throw new Error('Its text was not sealed for this conversation.', { cause: error })
-  }
 }
 
 /** A frame of an agent session bound to an encrypted conversation, with that conversation. */
@@ -108,30 +100,26 @@ const hasEnvelope = (prompt: unknown) =>
   })
 
 /**
- * `connect` with every runtime socket it opens sealing its turns. `keys` is the team key's
- * versions; where this computer holds none it throws, and an encrypted turn is refused.
+ * What makes each runtime socket seal its turns. `teams` reads the team key's versions; where this
+ * computer holds none it throws, and an encrypted turn is refused. So is a plain one opened for
+ * `teamId` once that team's turns came sealed.
  */
-export function sealingTurns<A extends unknown[]>(
-  keys: Keys,
-  connect: (...args: A) => SocketLike | null,
-) {
-  const turns: Turns = { bound: new Map(), steers: new Map(), tools: toolsEndpoint() }
+export function sealingTurns(teams: SealedTeams) {
+  const turns: Turns = { bound: new Map(), steers: new Map(), tools: toolsEndpoint(teams.keys) }
 
-  return (...args: A) => {
-    const runtime = connect(...args)
-
-    return runtime && sealedSocket(runtime, keys, turns)
-  }
+  return (runtime: SocketLike, teamId?: string) => sealedSocket(runtime, teams, turns, teamId)
 }
 
 function sealedSocket(
   runtime: SocketLike,
-  keys: Keys,
+  teams: SealedTeams,
   { bound, steers, tools }: Turns,
+  openedFor?: string,
 ): SocketLike {
+  const { keys } = teams
   const listeners: ((event: SocketEvent) => void)[] = []
-  // This socket's requests for a bound session's runtime state, by id.
-  const asked = new Set<unknown>()
+  // This socket's encrypted turns and requests for a bound session's runtime state, by id.
+  const asked = new Map<unknown, { method: string; sessionId: string }>()
   const deliver = (message: object | string) => {
     const data = typeof message === 'string' ? message : JSON.stringify(message)
 
@@ -157,11 +145,13 @@ function sealedSocket(
       const key = held.get(version)
 
       if (!key) throw new Error('This computer holds no team key.')
-      const turn = { teamId, conversationId, version, key, parentId }
+      const turn = { teamId, conversationId, version, key, keys: held, parentId }
       const prompt = opened(params.prompt, turn, held)
       const meta = await tools(params._meta, sessionId, turn)
 
+      teams.remember(teamId)
       bound.set(sessionId, turn)
+      asked.set(message.id, { method: message.method, sessionId })
 
       return { ...message, params: { ...params, prompt, _meta: meta } }
     }
@@ -173,24 +163,24 @@ function sealedSocket(
       const prompt = opened(params.prompt, was, held, sealed)
 
       if (typeof params.messageId === 'string') steers.set(params.messageId, sealed)
+      asked.set(message.id, { method: String(message.method), sessionId })
 
       return { ...message, params: { ...params, prompt } }
     }
-    if (hasEnvelope(params.prompt)) throw new Error('The turn does not name its conversation.')
+    if (hasEnvelope(params.prompt) || !teams.takesPlain(openedFor))
+      throw new Error('The turn does not name its conversation.')
 
     return message
   }
 
   function send(data: string | Uint8Array) {
     const message = typeof data === 'string' ? parse(data) : undefined
-    const turn = message?.method === 'session/prompt' || message?.method === '_openab/session/steer'
+    const method = String(message?.method)
+    const turn = method === 'session/prompt' || method === '_openab/session/steer'
+    const sessionId = String(message?.params?.sessionId)
 
-    if (
-      message &&
-      STATE.has(String(message.method)) &&
-      bound.has(String(message.params?.sessionId))
-    )
-      asked.add(message.id)
+    if (message && STATE.has(method) && bound.has(sessionId))
+      asked.set(message.id, { method, sessionId })
 
     if (!inbound && !turn) return runtime.send(data)
     inbound = (inbound ?? Promise.resolve())
@@ -214,28 +204,23 @@ function sealedSocket(
       })
   }
 
-  // Reply chunks of one shape are held for COALESCE_MS and sealed as one envelope; anything
-  // else (a tool call, an approval, the turn's end) first sends what is held.
-  let held: Held | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const seal = (one: Held, text: string) => {
-    const { key, version } = one.bound
-    const update = one.message.params?.update
-    const content = { ...update?.content, text: sealField(key, version, at(one.bound), text) }
+  // Each session's reply. Anything but a reply chunk (a tool call, an approval) first sends
+  // what is held.
+  const replies = new Map<string, ReturnType<typeof heldReply>>()
+  const answering = terminalAnswers()
+  const replyOf = (sessionId: string, turn: Bound) => {
+    const reply = heldReply((frame, plain) => {
+      const { params, ...message } = JSON.parse(frame) as Rpc
+      const update = params?.update
+      const { key, version } = bound.get(sessionId) ?? turn
+      const content = { ...update?.content, text: sealField(key, version, at(turn), plain) }
 
-    deliver({ ...one.message, params: { ...one.message.params, update: { ...update, content } } })
-  }
-  const flush = (whole: boolean) => {
-    clearTimeout(timer)
-    timer = undefined
-    const one = held
+      deliver({ ...message, params: { ...params, update: { ...update, content } } })
+    })
 
-    if (!one) return
-    const text = redactTokens(one.text)
-    const cut = whole ? text.length : unfinishedToken(text)
+    replies.set(sessionId, reply)
 
-    held = cut < text.length ? { ...one, text: text.slice(cut) } : undefined
-    if (cut > 0) seal(one, text.slice(0, cut))
+    return reply
   }
 
   /** The runtime's echo of a steer, sealed as the steer came, or whole when it reads otherwise. */
@@ -247,19 +232,40 @@ function sealedSocket(
     const sent = steers.get(String(update.id))?.get(update.text)
 
     steers.delete(String(update.id))
-    const text = sent ?? sealField(turn.key, turn.version, at(turn), update.text)
+    const text = sent ?? sealer(turn)(redactTokenShapesSync(update.text), 'text')
 
     return { ...message, params: { ...message.params, update: { ...update, text } } }
   }
 
-  /** Any frame but a reply chunk, after what is held; a sealed turn's goes by its tools' kinds. */
+  /** Any frame but a reply chunk, after what is held; a sealed turn's leaves sealed. */
   function passed(event: SocketEvent, found?: { message: Rpc; turn: Bound }) {
-    flush(true)
-    if (found) return deliver(retitled(steering(found.message, found.turn)))
-    const answer = asked.size ? parse(String(event.data)) : undefined
+    replies.forEach((reply) => reply.release())
+    if (found) {
+      const { message, turn } = found
+      const { sessionId, update } = message.params ?? {}
 
-    if (answer && asked.delete(answer.id))
-      return deliver({ ...answer, result: stateRetitled(answer.result) })
+      replies.get(String(sessionId))?.before(endsReply(update), isShown(message))
+
+      return deliver(frameSealed(answering(steering(message, turn)), sealer(turn)))
+    }
+    const answer = asked.size ? parse(String(event.data)) : undefined
+    const request = answer && asked.get(answer.id)
+
+    const turn = request && bound.get(request.sessionId)
+
+    if (request && turn) {
+      const { method, sessionId } = request
+      const seal = sealer(turn)
+      const isState = STATE.has(method)
+
+      asked.delete(answer.id)
+      replies.get(sessionId)?.before(method === 'session/prompt' || ended(answer.result))
+
+      return deliver({
+        ...ending(answer, seal),
+        ...(isState && { result: stateSealed(answer.result, seal) }),
+      })
+    }
     listeners.forEach((listener) => listener(event))
   }
 
@@ -268,16 +274,15 @@ function sealedSocket(
     const shape = found && chunkShape(found.message)
 
     if (!found || !shape) return passed(event, found)
-    const text = String(found.message.params?.update?.content?.text)
+    const { sessionId, update } = found.message.params ?? {}
+    const id = String(sessionId)
+    const reply = replies.get(id) ?? replyOf(id, found.turn)
 
-    if (held && held.shape !== shape) flush(true)
-    if (held) held.text += text
-    else held = { message: found.message, text, shape, bound: found.turn }
-    timer ??= setTimeout(() => flush(false), COALESCE_MS)
+    reply.add(String(update?.sessionUpdate), shape, String(update?.content?.text))
   }
   runtime.addEventListener('message', received)
   // Registered before the tunnel's own close listener, so what is held still goes out.
-  runtime.addEventListener('close', () => flush(true))
+  runtime.addEventListener('close', () => replies.forEach((reply) => reply.before(true)))
 
   return {
     get readyState() {

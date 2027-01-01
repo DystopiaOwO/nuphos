@@ -30,6 +30,7 @@ import Darwin
 import IOKit.pwr_mgt
 import ScreenCaptureKit
 import VideoToolbox
+import os
 
 setvbuf(stdout, nil, _IOLBF, 0)
 // A viewer that leaves mid-write must not take the host down with it.
@@ -91,16 +92,16 @@ let terminated = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 terminated.setEventHandler { leave() }
 terminated.resume()
 
-/// Every window a viewer fitted, so the host puts them back however it ends.
+/// Every window fitted now, once each, so the host puts them back however it ends.
 let fittedLock = NSLock()
-nonisolated(unsafe) var fittedWindows: [ObjectIdentifier: FittedWindow] = [:]
+nonisolated(unsafe) var fittedWindows: [FittedWindow] = []
 
-func leave() -> Never {
+func leave(_ code: Int32 = 0) -> Never {
     fittedLock.lock()
-    let windows = fittedWindows.values
+    let windows = fittedWindows
     fittedLock.unlock()
     for window in windows { window.restore() }
-    exit(0)
+    exit(code)
 }
 // Nuphos went before the watch above began.
 if kill(parent, 0) != 0 { exit(0) }
@@ -147,6 +148,14 @@ nonisolated final class Connection: @unchecked Sendable {
                 if n <= 0 { return }
                 sent += n
             }
+        }
+    }
+
+    /// Ends the `read` waiting for the viewer, whose thread then closes the connection.
+    func hangUp() {
+        writes.async { [self] in
+            guard !closed else { return }
+            shutdown(fd, SHUT_RDWR)
         }
     }
 
@@ -497,11 +506,14 @@ nonisolated final class FittedWindow: @unchecked Sendable {
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return old }
         let element = value as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 1)
-        // The same window keeps the frame it had before the first fit.
-        let same = old.map { CFEqual($0.element, element) } ?? false
-        if !same { old?.restore() }
+        fittedLock.lock()
+        defer { fittedLock.unlock() }
         guard let current = frame(of: element) else { return nil }
-        let window = FittedWindow(element: element, pid: pid, before: same ? old!.before : current)
+        // The same window keeps the frame it had before the first fit, whichever connection made
+        // that one: a viewer's own and the one WebRTC captures fit it in turn (#7903).
+        let same = fittedWindows.firstIndex { CFEqual($0.element, element) }.map { fittedWindows.remove(at: $0) }
+        let window = FittedWindow(element: element, pid: pid, before: same?.before ?? current)
+        fittedWindows.append(window)
         // Top-left stays, unless the new size would hang off the display.
         var origin = current.origin
         origin.x = max(display.minX, min(origin.x, display.maxX - size.width))
@@ -512,7 +524,14 @@ nonisolated final class FittedWindow: @unchecked Sendable {
 
     var frame: CGRect? { Self.frame(of: element) }
 
-    func restore() { set(before) }
+    /// Back where it was, unless a later fit of the same window has that to do.
+    func restore() {
+        fittedLock.lock()
+        defer { fittedLock.unlock() }
+        guard let index = fittedWindows.firstIndex(where: { $0 === self }) else { return }
+        fittedWindows.remove(at: index)
+        set(before)
+    }
 
     private func set(_ rect: CGRect) {
         var origin = rect.origin, size = rect.size
@@ -594,7 +613,7 @@ func currentCursor() -> [UInt8]? {
     return cursorUpdate(hotspot: hotspot, width: w, height: h, pixels: pixels, mask: mask)
 }
 
-nonisolated final class Viewer: NSObject, SCStreamOutput, @unchecked Sendable {
+nonisolated final class Viewer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let connection: Connection
     private let display: SCDisplay
     private var width: Int
@@ -768,12 +787,12 @@ nonisolated final class Viewer: NSObject, SCStreamOutput, @unchecked Sendable {
         let config = configuration()
         lock.unlock()
         let filter = window.map { SCContentFilter(desktopIndependentWindow: $0) } ?? SCContentFilter(display: display, excludingWindows: [])
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        nonisolated(unsafe) let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         } catch {
             fputs("mac-screen-host: capture output failed: \(error)\n", stderr)
-            return
+            return connection.hangUp()
         }
         lock.lock()
         self.stream = stream
@@ -781,9 +800,22 @@ nonisolated final class Viewer: NSObject, SCStreamOutput, @unchecked Sendable {
         latest = nil
         keyframe = true
         lock.unlock()
-        stream.startCapture { error in
-            if let error { fputs("mac-screen-host: capture failed: \(error)\n", stderr) }
+        stream.startCapture { [weak self] error in
+            if let error { self?.stream(stream, didStopWithError: error) }
         }
+    }
+
+    /// The capture did not start, or macOS stopped it: no picture comes any more, so the viewer is
+    /// let go and connects again, instead of keeping the last one (#7873).
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        os_log(.error, "capture failed: %{public}@", "\(error)")
+        // Stop Sharing, on this Mac: over for every viewer. The code tells Nuphos not to start again
+        // for one that only reconnects (startHost in mac-screen.ts).
+        if (error as? SCStreamError)?.code == .userStopped { leave(3) }
+        lock.lock()
+        let current = stream === self.stream
+        lock.unlock()
+        if current { connection.hangUp() }
     }
 
     /// One window fitted to `size` points, or with nil the whole display; the stream restarts at the
@@ -799,20 +831,22 @@ nonisolated final class Viewer: NSObject, SCStreamOutput, @unchecked Sendable {
             next = FittedWindow.fit(size, on: bounds, keeping: old)
             usleep(150_000) // The app takes its new size.
             window = next?.captureWindow()
-            if window == nil { next = nil }
+            if window == nil {
+                next?.restore()
+                next = nil
+            }
         }
-        if next == nil { old?.restore() }
+        if next !== old { old?.restore() }
         let frame = window.map(\.frame) ?? bounds
-        stream?.stopCapture { _ in }
-        fittedLock.lock()
-        fittedWindows[ObjectIdentifier(self)] = next
-        fittedLock.unlock()
         lock.lock()
+        let replaced = stream
+        stream = nil
         fitted = next
         width = max(Int(frame.width.rounded()) & ~1, 2)
         height = max(Int(frame.height.rounded()) & ~1, 2)
         resized = true
         lock.unlock()
+        replaced?.stopCapture { _ in }
         startCapture(window: window)
     }
 
@@ -937,7 +971,8 @@ nonisolated final class Viewer: NSObject, SCStreamOutput, @unchecked Sendable {
             encoding = false
             if data == nil { wanted = true; keyframe = true }
             lock.unlock()
-            pump()
+            // Not on VideoToolbox's callback: encoding there waits for the encode that waits for this callback to return.
+            queue.async { self.pump() }
         }
     }
 
@@ -950,9 +985,6 @@ nonisolated final class Viewer: NSObject, SCStreamOutput, @unchecked Sendable {
         fitted = nil
         lock.unlock()
         window?.restore()
-        fittedLock.lock()
-        fittedWindows[ObjectIdentifier(self)] = nil
-        fittedLock.unlock()
         connection.close()
     }
 }
@@ -1021,6 +1053,28 @@ func viewerCount(_ change: Int) {
 }
 viewerCount(0)
 
+func screenIsLocked() -> Bool {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
+// A locked Mac turns its display off after seconds, and there is nothing left to capture. So the
+// display stays awake while somebody watches a locked Mac; an unlocked one keeps its own timer.
+nonisolated(unsafe) var displayAwake: IOPMAssertionID = 0
+let lockWatch = DispatchSource.makeTimerSource(queue: .main)
+lockWatch.schedule(deadline: .now(), repeating: 1)
+lockWatch.setEventHandler {
+    let wanted = viewers > 0 && screenIsLocked()
+    guard wanted != (displayAwake != 0) else { return }
+    if wanted {
+        IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                    "Somebody is watching this locked Mac's screen" as CFString, &displayAwake)
+    } else {
+        IOPMAssertionRelease(displayAwake)
+        displayAwake = 0
+    }
+}
+lockWatch.activate()
+
 Thread.detachNewThread {
     while true {
         let fd = accept(server, nil, nil)
@@ -1043,7 +1097,7 @@ Thread.detachNewThread {
                     return content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
                 })
                 guard let display else {
-                    fputs("mac-screen-host: no display to show, even after waking it\n", stderr)
+                    os_log(.error, "no display to show, even after waking it")
                     Darwin.close(fd)
                     return
                 }
@@ -1054,7 +1108,7 @@ Thread.detachNewThread {
                     viewerCount(-1)
                 }
             } catch {
-                fputs("mac-screen-host: no screen: \(error)\n", stderr)
+                os_log(.error, "no screen: %{public}@", "\(error)")
                 Darwin.close(fd)
             }
         }

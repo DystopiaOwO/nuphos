@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test'
 
 import { CodexTurnFailedError } from './codex-turn-failure'
-import { CONTEXT_TOO_LONG_MESSAGE } from './plain-failure'
+import {
+  COMPACTION_THRASH_MESSAGE,
+  CONTEXT_TOO_LONG_MESSAGE,
+  HISTORY_STARTED_OVER_MESSAGE,
+} from './plain-failure'
 import { OpenAbRpcError } from './openab-acp-errors'
 import { classifyPreviewInterruption } from './preview-transcript'
 
@@ -31,15 +35,30 @@ const overflows = {
     '**Internal Error** (code: -32603)\nInternal error: The total text input size exceeds 8 MB\n> {"errorName":"APIError","service":"session"}',
     -32603,
   ),
+  codex: new CodexTurnFailedError(
+    "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+  ),
+}
+
+const beyondCompaction = {
   // The agent's CLI, when even compacting its history would not fit (#6296).
   compaction: new OpenAbRpcError(
     '**Internal Error** (code: -32603)\nInternal error: Conversation history too large to compact',
     -32603,
   ),
-  codex: new CodexTurnFailedError(
-    "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+  // The same, when the history stays too large even with media stripped.
+  strippedCompaction: new OpenAbRpcError(
+    '**Internal Error** (code: -32603)\nInternal error: Session too large to compact - context exceeds model limit even after stripping media',
+    -32603,
   ),
 }
+
+test('a history too large to compact says the next message starts from the recent part', () => {
+  for (const error of Object.values(beyondCompaction)) {
+    expect(formatAgentStreamError(error)).toBe(HISTORY_STARTED_OVER_MESSAGE)
+    expect(classifyPreviewInterruption(error, false).message).toBe(HISTORY_STARTED_OVER_MESSAGE)
+  }
+})
 
 test('a conversation too long for the model is one plain sentence, live and stored alike', () => {
   for (const [agent, error] of Object.entries(overflows)) {
@@ -64,4 +83,18 @@ test("the provider's own text never reaches the user", () => {
 
 test('a stopped turn is still reported as stopped', () => {
   expect(classifyPreviewInterruption(opencode, true).reason).toBe('cancelled')
+})
+
+// Claude Code's own advice names a variable Nuphos sets, which the user cannot change.
+const THRASHING =
+  'Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row. The CLAUDE_CODE_AUTO_COMPACT_WINDOW variable, set in the environment that Claude Code started in, limits the context to 200K tokens. If your model accepts more tokens, raise the value and restart Claude Code. Otherwise, a file or tool output is likely too large: try reading in smaller chunks, or use /clear to start fresh.'
+
+test("a compaction loop is said plainly, without Claude Code's environment advice", () => {
+  const error = new OpenAbRpcError(
+    `**Internal Error** (code: -32603)\nInternal error: ${THRASHING}\n> {"errorKind":"invalid_request"}`,
+    -32603,
+  )
+
+  expect(formatAgentStreamError(error)).toBe(COMPACTION_THRASH_MESSAGE)
+  expect(classifyPreviewInterruption(error, false).message).toBe(COMPACTION_THRASH_MESSAGE)
 })

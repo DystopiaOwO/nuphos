@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 
 import { useComposerOverlay } from '../agent/panel/composerOverlay'
-import { AUTO_SCROLL_BOTTOM_THRESHOLD } from '../agent/panel/model'
+import { useJumpToLatest } from '../agent/panel/useJumpToLatest'
 
-import { stillStuck } from './followBottom'
+import { nearBottom, stillStuck } from './followBottom'
 
+import type { CountedMessage } from '../agent/panel/conversationFollow'
 import type { RefObject } from 'react'
 
 /**
@@ -12,10 +13,11 @@ import type { RefObject } from 'react'
  * the typing bubble, an image or code block that lays out later, a taller
  * composer), as long as the reader is at or near the bottom, with the same
  * threshold a conversation uses. Only the reader scrolling up lets go
- * (stillStuck). Returns a jump back.
+ * (stillStuck). Returns a jump back, and the jump-to-latest button's props while
+ * the view does not follow.
  *
- * Its end keeps room for the bars floating above `composer` (a status banner,
- * the reply bar), so the newest post stays whole above them.
+ * Its end keeps room for the bars floating above `composer` (a status banner),
+ * so the newest post stays whole above them.
  *
  * While it follows, the bottom is the anchor, so the browser's scroll anchoring
  * is off: when a full chat drops its oldest post as a reply lands, anchoring
@@ -24,10 +26,12 @@ import type { RefObject } from 'react'
 export function useStickToBottom(
   ref: RefObject<HTMLDivElement | null>,
   composer: HTMLElement | null,
+  messages: readonly CountedMessage[],
 ) {
   const stuck = useRef(true)
   const lastTop = useRef(0)
   const room = useComposerOverlay(composer)
+  const { show, setShow, unseen } = useJumpToLatest(messages, messages.at(-1)?.id)
 
   // The scroller's box shrinks by it, so a reader at the bottom stays there.
   useLayoutEffect(() => {
@@ -39,7 +43,9 @@ export function useStickToBottom(
   useLayoutEffect(() => {
     const scroller = ref.current
 
-    if (scroller) follow(scroller, stuck, lastTop)
+    if (!scroller) return
+    follow(scroller, stuck, lastTop)
+    setShow(!stuck.current)
   })
 
   useEffect(() => {
@@ -48,8 +54,14 @@ export function useStickToBottom(
 
     if (!scroller || !content) return
     lastTop.current = scroller.scrollTop
-    const onScroll = () => settle(scroller, stuck, lastTop)
-    const sizes = new ResizeObserver(() => follow(scroller, stuck, lastTop))
+    const onScroll = () => {
+      settle(scroller, stuck, lastTop)
+      setShow(!stuck.current)
+    }
+    const sizes = new ResizeObserver(() => {
+      follow(scroller, stuck, lastTop)
+      setShow(!stuck.current)
+    })
 
     scroller.style.overflowAnchor = stuck.current ? 'none' : ''
     scroller.addEventListener('scroll', onScroll, { passive: true })
@@ -60,16 +72,22 @@ export function useStickToBottom(
       scroller.removeEventListener('scroll', onScroll)
       sizes.disconnect()
     }
-  }, [ref])
+  }, [ref, setShow])
 
-  return useCallback(() => {
+  const stickToBottom = useCallback(() => {
     const scroller = ref.current
 
     stuck.current = true
+    setShow(false)
     if (!scroller) return
     scroller.style.overflowAnchor = 'none'
     scroller.scrollTop = scroller.scrollHeight
-  }, [ref])
+  }, [ref, setShow])
+
+  return {
+    stickToBottom,
+    jump: show ? { unseen, onClick: stickToBottom, overlayHeight: room } : null,
+  }
 }
 
 /**
@@ -79,9 +97,8 @@ export function useStickToBottom(
  */
 function settle(scroller: HTMLElement, stuck: RefObject<boolean>, lastTop: RefObject<number>) {
   const top = scroller.scrollTop
-  const near = scroller.scrollHeight - top - scroller.clientHeight <= AUTO_SCROLL_BOTTOM_THRESHOLD
 
-  stuck.current = stillStuck(stuck.current, near, top, lastTop.current)
+  stuck.current = stillStuck(stuck.current, nearBottom(scroller), top, lastTop.current)
   scroller.style.overflowAnchor = stuck.current ? 'none' : ''
   lastTop.current = top
 }
@@ -89,4 +106,29 @@ function settle(scroller: HTMLElement, stuck: RefObject<boolean>, lastTop: RefOb
 function follow(scroller: HTMLElement, stuck: RefObject<boolean>, lastTop: RefObject<number>) {
   settle(scroller, stuck, lastTop)
   if (stuck.current) scroller.scrollTop = scroller.scrollHeight
+}
+
+/**
+ * A ref for the reply row, which grows the composer by its height and the chat
+ * above gives that up. A reader scrolled up keeps the lines that ended at the
+ * composer, not the ones at the top (#3542): the chat scrolls by the row's
+ * height as it opens and back as it closes. At the bottom the chat already
+ * follows (useStickToBottom), so closing leaves it there.
+ */
+export function useKeepLinesAboveRow(ref: RefObject<HTMLDivElement | null>) {
+  return useCallback(
+    (row: HTMLDivElement | null) => {
+      const scroller = ref.current
+
+      if (!scroller || !row) return
+      const height = row.offsetHeight
+
+      scroller.scrollTop += height
+
+      return () => {
+        if (!nearBottom(scroller)) scroller.scrollTop -= height
+      }
+    },
+    [ref],
+  )
 }

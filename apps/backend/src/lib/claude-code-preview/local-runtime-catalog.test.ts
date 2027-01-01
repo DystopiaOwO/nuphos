@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test } from 'bun:test'
 import { mergeAgentRegistry, reportedAgents } from '@/lib/agent/devices/agent-registry'
 import { localRuntimeId, parseLocalRuntimeUrl } from '@/lib/agent/devices/local-runtime/address'
 import { localRuntimeStatusSchema } from '@/lib/agent/devices/local-runtime/protocol'
+import { unavailableReason } from '@/lib/agent/thread-runtime'
 import { real, useObservability } from '@/lib/test/doubles/observability'
 
 import { listOwnLocalRuntimes, resolveLocalRuntimeEndpoint } from './local-runtime-catalog'
@@ -21,6 +22,7 @@ const runtimeId = localRuntimeId(ref)
 
 let teams: Set<string>
 let presence: LocalRuntimePresence | null
+let refused: Set<string>
 
 function device(userId: string, deviceId: string, label: string): AgentDevice {
   return {
@@ -48,6 +50,7 @@ const deps: LocalRuntimeCatalogDeps = {
   },
   isMember: async (userId, teamId) => teams.has(`${userId}:${teamId}`),
   getPresence: async () => presence,
+  signInRefused: async () => refused,
 }
 
 function online(loggedIn: boolean | null = true, codex = false): LocalRuntimePresence {
@@ -83,6 +86,7 @@ function registered(...providers: string[]): LocalRuntimeCatalogDeps {
 beforeEach(() => {
   teams = new Set(['owner:t1', 'teammate:t1'])
   presence = online()
+  refused = new Set()
 })
 
 describe('local runtime catalog', () => {
@@ -96,6 +100,29 @@ describe('local runtime catalog', () => {
       local: { ownerUserId: 'owner', deviceId: 'mac-1', signedIn: true },
     })
     expect(await listOwnLocalRuntimes('t2', 'owner', deps)).toEqual([])
+  })
+
+  test('an agent whose sign-in was refused is marked, and stays usable', async () => {
+    refused = new Set([runtimeId])
+    const inventory = (loggedIn: boolean | null) => {
+      const { status, ...rest } = online(loggedIn)
+
+      return { ...rest, status: { agents: status?.agents ?? {}, agentInventory: [] } }
+    }
+    const listing = async () => (await listOwnLocalRuntimes('t1', 'owner', deps))[0]?.local
+
+    for (const reported of [true, null]) {
+      presence = inventory(reported)
+      expect(await listing()).toMatchObject({ signedIn: reported, signInRefused: true })
+      // A sub-task still starts there: its turn is what can clear the refusal.
+      const local = await listing()
+
+      expect(local && unavailableReason({ provider: 'claude-code', local })).toBeUndefined()
+    }
+
+    presence = inventory(false)
+    expect(await listing()).toMatchObject({ signedIn: false })
+    expect((await listing())?.signInRefused).toBeUndefined()
   })
 
   test('a computer that opens its desktop on request says so', async () => {
@@ -155,11 +182,12 @@ describe('local runtime catalog', () => {
       ] as RegisteredAgent[],
     }
     const cli = { cli: { installed: true, loggedIn: true } }
+    const custom = { cli: { ...cli.cli, customProvider: 'gw.example.com' } }
 
     presence = {
       ...online(),
       status: {
-        agents: { 'claude-code': cli },
+        agents: { 'claude-code': custom },
         instances: [{ instanceId: work, provider: 'claude-code', label: 'Claude Code', ...cli }],
       },
     }
@@ -168,6 +196,8 @@ describe('local runtime catalog', () => {
       access: { ...deps.access, listDevices: async () => [named] },
     })
 
+    // Each shows the custom provider it runs on itself.
+    expect(listed.map(({ local }) => local.customProvider)).toEqual(['gw.example.com', undefined])
     expect(listed.map(({ label, local }) => [label, local.agentLabel, local.online])).toEqual([
       ['Main in Olivia’s MacBook', 'Main', true],
       ['Review in Olivia’s MacBook', 'Review', true],
@@ -243,6 +273,26 @@ describe('local runtime catalog', () => {
     })
   })
 
+  test('the endpoint names the Nuphos the computer reports running', async () => {
+    const hostOf = async (reported: Record<string, unknown>, client?: string) => {
+      presence = { ...online(), client, status: { ...online().status!, ...reported } }
+
+      return await resolveLocalRuntimeEndpoint('t1', runtimeId, 'owner', 'control', deps)
+    }
+
+    expect(await hostOf({ app: { version: '0.180.0' } })).toMatchObject({
+      host: { app: 'desktop', version: '0.180.0' },
+    })
+    // A self-updating CLI host also reports its own version as `app`.
+    expect(await hostOf({ cliVersion: '0.41.7', app: { version: '0.41.7' } })).toMatchObject({
+      host: { app: 'cli', version: '0.41.7' },
+    })
+    expect(await hostOf({}, 'nuphos-desktop/0.119.2')).toMatchObject({
+      host: { app: 'desktop', version: '0.119.2' },
+    })
+    expect(await hostOf({})).not.toHaveProperty('host')
+  })
+
   test('each agent the computer runs is its own option with its own provider', async () => {
     presence = online(true, true)
     const listed = await listOwnLocalRuntimes('t1', 'owner', deps)
@@ -273,6 +323,36 @@ describe('local runtime catalog', () => {
     await expect(
       resolveLocalRuntimeEndpoint('t1', codexId, 'owner', 'transport', deps),
     ).rejects.toMatchObject({ code: 'runtime_not_found' })
+  })
+
+  test('a connected computer without the agent says why, instead of that it is offline', async () => {
+    const codexId = localRuntimeId({ ...ref, provider: 'codex' })
+    const presence = online()
+
+    presence.status!.agentErrors = { codex: 'The agent failed to start.' }
+    const found = registered('codex')
+    const connected = {
+      ...found,
+      access: {
+        ...found.access,
+        listDevices: async (owner: string) => {
+          const codex = await found.access.getDevice(owner, 'mac-1')
+
+          return codex ? [codex] : []
+        },
+      },
+      getPresence: async () => presence,
+    }
+
+    await expect(
+      resolveLocalRuntimeEndpoint('t1', codexId, 'owner', 'transport', connected),
+    ).rejects.toThrow('though its computer is connected. The agent failed to start.')
+    const listed = await listOwnLocalRuntimes('t1', 'owner', connected)
+
+    expect(listed.find((runtime) => runtime.id === codexId)?.local).toMatchObject({
+      online: false,
+      probeError: 'The agent failed to start.',
+    })
   })
 
   test('an agent of its own a host lists signed out waits for its computer while it is offline', async () => {
@@ -405,6 +485,21 @@ describe('local runtime catalog', () => {
     expect((await listOwnLocalRuntimes('t1', 'owner', catalogDeps))[0]?.local).toMatchObject({
       probeError: message,
     })
+  })
+
+  test('says when a runtime signed in with an API key, and only while it is signed in', async () => {
+    const claude = async (loggedIn: boolean) => {
+      presence = {
+        ...online(),
+        status: { agents: { 'claude-code': { cli: { installed: true, loggedIn, apiKey: true } } } },
+      }
+      const rows = await listOwnLocalRuntimes('t1', 'owner', deps)
+
+      return rows.find((row) => row.provider === 'claude-code')?.local
+    }
+
+    expect(await claude(true)).toMatchObject({ apiKey: true })
+    expect(await claude(false)).not.toHaveProperty('apiKey')
   })
 
   test('a signed-out CLI refuses turns with its own reason', async () => {
@@ -637,7 +732,7 @@ describe('a computer that reports settings without a model list', () => {
           },
         },
       },
-    } as LocalRuntimePresence
+    }
   }
 
   test('its effort reaches the catalog, instead of being lost with the missing model id', async () => {
@@ -692,7 +787,7 @@ describe('a computer that reports settings without a model list', () => {
           },
         },
       },
-    } as LocalRuntimePresence
+    }
     const catalog = await localRuntimeModels(runtimeId, undefined, {
       getPresence: async () => presence,
     })
@@ -721,7 +816,7 @@ describe('a computer that reports settings without a model list', () => {
       ),
     )
 
-    presence = { conn: 'c1', seenAt: Date.now(), status } as LocalRuntimePresence
+    presence = { conn: 'c1', seenAt: Date.now(), status }
     const catalog = await localRuntimeModels(runtimeId, undefined, {
       getPresence: async () => presence,
     })

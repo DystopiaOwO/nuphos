@@ -87,3 +87,36 @@ test('instanceStatus preserves version on added instances whose CLI failed the m
     },
   ])
 })
+
+test('tunnelStatusOf says why an agent is absent', () => {
+  const agents = agentsWith({
+    codex: { cli: { installed: true, path: '/bin/codex', loggedIn: true }, error: 'It failed.' },
+  })
+  const status = tunnelStatusOf(agents, 'https://api.test')
+
+  assert.equal(status.agents['codex'], undefined)
+  assert.deepEqual(status.agentErrors, { codex: 'It failed.' })
+})
+
+test('a custom provider is reported by its host for this computer’s own and an added agent', () => {
+  const cli: AgentCliStatus = {
+    installed: true,
+    path: '/usr/bin/codex',
+    loggedIn: true,
+    customProvider: 'gw.example.com',
+  }
+  const agents = agentsWith({ codex: { cli, runtime: {} as Agent['runtime'] } })
+  const added = {
+    metadata: { instanceId: 'i-1', provider: 'codex', label: 'Codex' },
+    controller: {
+      state: () => ({ agents }),
+      status: () => tunnelStatusOf(agents, 'https://api.test'),
+    },
+  } as unknown as Entry
+
+  assert.equal(
+    tunnelStatusOf(agents, 'https://api.test').agents.codex?.cli.customProvider,
+    'gw.example.com',
+  )
+  assert.equal(instanceStatus([added])[0]?.cli?.customProvider, 'gw.example.com')
+})

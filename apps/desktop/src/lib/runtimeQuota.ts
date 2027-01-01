@@ -2,7 +2,7 @@ import { t } from '../i18n/index.ts'
 
 import type { RuntimeQuota, RuntimeQuotaWindow } from '../types/runtime'
 
-export type QuotaTone = 'ok' | 'warning' | 'exhausted'
+export type QuotaTone = 'ok' | 'warning' | 'danger' | 'exhausted'
 
 export function mostConstrainedWindow(quota: RuntimeQuota | undefined): RuntimeQuotaWindow | null {
   if (!quota?.available || quota.windows.length === 0) return null
@@ -27,7 +27,22 @@ const windowScope = (window: RuntimeQuotaWindow) =>
     ? undefined
     : labelParts(window).find((part) => part !== 'Weekly' && !isHourPart(part))
 
-export type QuotaRow = { name: string; scope?: string; window: RuntimeQuotaWindow }
+export type QuotaRow = { name: string; window: RuntimeQuotaWindow }
+
+/** The usage `model` draws on. Antigravity keeps one quota per model family, the `3p-` windows
+ *  for Claude and GPT and the rest for Gemini; every other runtime, and a model of neither
+ *  family, keeps them all. The backend's `windowsFor` decides the same way. */
+export function modelQuota(quota: RuntimeQuota | undefined, model = ''): RuntimeQuota | undefined {
+  const gemini = /gemini/iu.test(model)
+  const thirdParty = /claude|gpt/iu.test(model)
+
+  if (quota?.provider !== 'antigravity' || gemini === thirdParty) return quota
+
+  return {
+    ...quota,
+    windows: quota.windows.filter((window) => window.id.startsWith('3p-') === thirdParty),
+  }
+}
 
 /** The unscoped windows, or, when there are none, the scoped ones. */
 const unscopedFirst = (windows: RuntimeQuotaWindow[]) => {
@@ -56,10 +71,10 @@ export function quotaRows(quota: RuntimeQuota | undefined): QuotaRow[] {
   const session = tightest(hourly.filter((window) => Number(windowHours(window)) === shortest))
   const week = tightest(unscopedFirst(quota.windows.filter(isWeekly)))
   const rows: QuotaRow[] = []
-  const add = (name: string, window: RuntimeQuotaWindow) => {
+  const add = (short: string, window: RuntimeQuotaWindow) => {
     const scope = windowScope(window)
 
-    rows.push({ name: scope ? `${name} ${scope}` : name, ...(scope ? { scope } : {}), window })
+    rows.push({ name: scope ? `${short} ${scope}` : short, window })
   }
 
   if (session) add(t('{h}h', { h: windowHours(session) ?? '' }), session)
@@ -69,13 +84,40 @@ export function quotaRows(quota: RuntimeQuota | undefined): QuotaRow[] {
   const only = mostConstrainedWindow(quota)
   const names: Record<string, string> = { Monthly: t('Month'), Daily: t('Day') }
 
-  return only ? [{ name: names[only.label] ?? only.label, window: only }] : []
+  if (!only) return []
+
+  return [{ name: names[only.label] ?? only.label, window: only }]
+}
+
+/** The line of `quotaRows` that reads when only one fits: the tightest. A window that stays in
+ *  the tooltip (Claude's "Weekly · Opus", say) never picks it. */
+export function tightestQuotaRow(quota: RuntimeQuota | undefined): QuotaRow | undefined {
+  return quotaRows(quota).reduce<QuotaRow | undefined>(
+    (worst, row) => (!worst || row.window.usedPercent > worst.window.usedPercent ? row : worst),
+    undefined,
+  )
+}
+
+/** The line of a runtime no model is picked for yet: the model family with the most left, since
+ *  the runtime can still run on it while another is used up. */
+export function pickerQuotaRow(quota: RuntimeQuota | undefined): QuotaRow | undefined {
+  return ['gemini', 'claude']
+    .flatMap((family) => tightestQuotaRow(modelQuota(quota, family)) ?? [])
+    .sort((a, b) => a.window.usedPercent - b.window.usedPercent)
+    .at(0)
+}
+
+/** Warning from 80% used and danger from 95%, as on iOS and Android. `exhausted` is danger too,
+ *  but only a spent window reads "Limit". */
+export function usageTone(usedPercent: number): QuotaTone {
+  if (usedPercent >= 100) return 'exhausted'
+  if (usedPercent >= 95) return 'danger'
+
+  return usedPercent >= 80 ? 'warning' : 'ok'
 }
 
 export function quotaWindowTone(window: RuntimeQuotaWindow): QuotaTone {
-  if (window.usedPercent >= 100) return 'exhausted'
-
-  return window.usedPercent >= 80 ? 'warning' : 'ok'
+  return usageTone(window.usedPercent)
 }
 
 export function quotaTone(quota: RuntimeQuota | undefined): QuotaTone {

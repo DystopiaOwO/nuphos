@@ -13,13 +13,16 @@ import { usePendingMessages } from '@/lib/test/doubles/pending-messages'
 import { usePendingQueue } from '@/lib/test/doubles/pending-queue'
 import { useRunCancel } from '@/lib/test/doubles/run-cancel'
 import { useRuntimeCatalog } from '@/lib/test/doubles/runtime-catalog'
+import { signIn } from '@/lib/test/sign-in'
 
 import type { AgentConversation } from '@/lib/agent/db'
+import type { MessageMetadata } from '@/lib/agent/message-metadata'
 import type { PendingUserMessage } from '@/lib/agent/pending-message-types'
+import type { McpCallContext } from '@/routes/mcp/types'
 
 const ME = 'a'.repeat(24)
 const TEAMMATE = 'b'.repeat(24)
-const ctx = { userId: ME }
+const ctx = { userId: ME, principal: signIn(ME) }
 const session = { sessionId: 's1', userId: ME, teamId: 't1', messageCount: 6 } as AgentConversation
 
 let member: boolean
@@ -33,6 +36,8 @@ let active: { streamId: string } | null
 let frames: Record<string, { id: string; frame: string }[]>
 // A self-hosted compose stack runs without Redis: runs live in this process only.
 let redisOn: boolean
+// Redis is on, but the read of a stream failed.
+let framesUnreadable: boolean
 
 useArchiveCleanup({ cleanUpArchived: async () => {} })
 useIdentity({ getTeamMembership: async () => (member ? { role: 'MEMBER' } : null) })
@@ -86,8 +91,8 @@ usePendingMessages({
 })
 useAgentRunStore({
   getActiveAgentRunForSession: async () => (redisOn ? active : null),
-  readAgentRunFramesAfter: async (_owner, streamId, after, count) => {
-    if (!redisOn) return null
+  readAgentRunFramesAfter: async (_owner, _session, streamId, after, count) => {
+    if (!redisOn || framesUnreadable) return null
     const all = frames[streamId] ?? []
     const from = after === '-' ? 0 : all.findIndex((entry) => entry.id === after) + 1
 
@@ -128,6 +133,7 @@ beforeEach(() => {
   active = null
   frames = {}
   redisOn = true
+  framesUnreadable = false
   agentRuns.clear()
 })
 
@@ -251,6 +257,28 @@ describe('nuphos_list_queue and nuphos_remove_queued', () => {
     expect(queue).toHaveLength(1)
   })
 
+  test('a Bot token takes back what it sent, not what its person queued', async () => {
+    const bot = {
+      ...ctx,
+      cliToken: { token: 'x', principal: { id: 'tok-1', botSessionId: 'bot-1' } },
+    } as unknown as McpCallContext
+
+    queue = [
+      waiting('m1', ME, 'app'),
+      waiting('m2', ME),
+      { ...waiting('m3', ME), metadata: { cliTokenId: 'tok-1' } as MessageMetadata },
+    ]
+    for (const id of ['m1', 'm2'])
+      expect(errorText(await nuphosRemoveQueued({ session_id: 's1', queued_id: id }, bot))).toBe(
+        'Only the person who sent a message can take it back',
+      )
+    const listed = body(await nuphosListQueue({ session_id: 's1' }, bot)).queued
+
+    expect(listed.map((entry: { mine: boolean }) => entry.mine)).toEqual([false, false, true])
+    await nuphosRemoveQueued({ session_id: 's1', queued_id: 'm3' }, bot)
+    expect(queue.map((message) => message.id)).toEqual(['m1', 'm2'])
+  })
+
   test('an unreadable session lists nothing', async () => {
     readable = null
     queue = [waiting('m1', TEAMMATE)]
@@ -345,6 +373,22 @@ describe('nuphos_events', () => {
       turn_ended: true,
       cursor: 'st1/3',
     })
+  })
+
+  test('a run this process holds for another conversation is not read', async () => {
+    framesUnreadable = true
+    active = { streamId: 'st1' }
+    agentRuns.set('k', {
+      key: 'k',
+      userId: ME,
+      sessionId: 's2',
+      streamId: 'st1',
+      done: false,
+      createdAt: Date.now(),
+      frames: [frame({ type: 'text-delta', id: 't', delta: 'Hi' })],
+    } as never)
+
+    expect(body(await nuphosEvents({ session_id: 's1' }, ctx))).toMatchObject({ events: [] })
   })
 
   test('with nothing running there is nothing to read', async () => {

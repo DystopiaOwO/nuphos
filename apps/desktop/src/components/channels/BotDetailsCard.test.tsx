@@ -9,8 +9,7 @@ mock.module('../agent/AgentAvatar', () => ({
     createElement('span', { 'data-avatar-size': String(size) }),
 }))
 mock.module('../agent/EditBotDialog', () => ({
-  EditBotDialog: ({ runtime }: { runtime?: { value: { label: string } | null } }) =>
-    createElement('div', { role: 'dialog' }, 'Edit Bot dialog', runtime?.value?.label),
+  EditBotDialog: () => createElement('div', { role: 'dialog' }, 'Edit Bot dialog'),
 }))
 
 const dom = new Window()
@@ -75,16 +74,6 @@ test("the card shows the Bot's face and name, with Edit Bot for its owner", asyn
   assert.ok(edit)
   await act(async () => edit.click())
   assert.match(card.container.textContent, /Edit Bot dialog/)
-  await card.unmount()
-})
-
-test("the owner's runtime control reaches Edit Bot, where the runtime is changed", async () => {
-  const card = await render({
-    runtime: { value: { id: 'r1', provider: 'claude-code', label: 'Studio Mac' } },
-  })
-
-  await act(async () => card.button('Edit Bot')?.click())
-  assert.match(card.container.textContent, /Edit Bot dialogStudio Mac/)
   await card.unmount()
 })
 

@@ -15,16 +15,22 @@ data class ChannelAgent(val sessionId: String, val title: String = "", val owner
     /** The tint its face sits on; null for none. */
     val avatarBackground: String? = null,
     /** Whether it can reply now, as the server works it out. */
-    val presence: BotPresence? = null) {
+    val presence: BotPresence? = null,
+    /** Only that it is in a turn and which chat the turn answers, for members who cannot read the Bot's own Task. */
+    val runtimeState: JsonValue? = null) {
     companion object {
         /**
          * The strip above the composer while a Bot's own chat has its computer offline, in the Task's words,
-         * as on Desktop. A group chat says nothing: its members show whether each Bot can reply, and only
+         * as on Desktop, or its agent not available on a connected one, in the backend's words. A group chat says nothing: its members show whether each Bot can reply, and only
          * a Bot's owner can bring it back.
          */
         fun offlineStrip(agents: List<ChannelAgent>, botId: String?): String? {
-            val away = agents.any { it.sessionId == botId && it.presence?.state == "offline" && it.presence.reason == "computer_offline" }
-            return if (away) Words(R.string.convtext_runtime_offline) else null
+            val presence = agents.firstOrNull { it.sessionId == botId }?.presence?.takeIf { it.state == "offline" }
+            return when (presence?.reason) {
+                "computer_offline" -> Words(R.string.convtext_runtime_offline)
+                "agent_unavailable" -> presence.note()
+                else -> null
+            }
         }
     }
 }
@@ -35,7 +41,7 @@ data class ChannelAgent(val sessionId: String, val title: String = "", val owner
  */
 @Serializable
 data class BotPresence(val state: String, val reason: String? = null, val resetsAt: String? = null, val message: String? = null) {
-    /** The colour of its dot: green can reply, amber needs a person or a wait, red cannot run, as in the runtime menu. */
+    /** The colour of its dot: green can reply, amber needs a person, red cannot run or is out of usage, as in the runtime menu. */
     enum class Tone { Ready, Waiting, Down }
 
     /** What a chat's member list shows beside the Bot, in Desktop's words. */
@@ -44,7 +50,7 @@ data class BotPresence(val state: String, val reason: String? = null, val resets
         state == "busy" -> Tone.Ready to Words(R.string.chats_presence_busy)
         reason == "computer_offline" -> Tone.Down to Words(R.string.chats_presence_offline)
         reason == "sign_in_required" -> Tone.Waiting to Words(R.string.chats_presence_sign_in)
-        reason == "usage_limit" -> Tone.Waiting to Words(R.string.chats_presence_usage)
+        reason == "usage_limit" -> Tone.Down to Words(R.string.chats_presence_usage)
         else -> Tone.Down to Words(R.string.chats_presence_unavailable)
     }
 
@@ -97,6 +103,8 @@ data class ChannelPost(
     val reactions: List<MessageReaction> = emptyList(),
     /** The Nuphos objects it names, as cards under its words (#6602). */
     val refs: List<EntityRef> = emptyList(),
+    /** The artifacts an agent passed to the post, each a card under it that opens (#9029). */
+    val artifacts: List<ToolCard> = emptyList(),
 ) {
     fun isMine(viewerId: String?): Boolean = !isAgent && viewerId != null && senderId == viewerId
 
@@ -131,7 +139,10 @@ data class ChannelPost(
             val text = if (cited.isEmpty()) display.text.trim()
                 else parts.filterIsInstance<ReplyFiles.Segment.Text>().joinToString("\n\n") { it.text.trim() }
             val refs = message.parts.mapNotNull { (it as? ChatPart.Other)?.value?.let(EntityRef::from) }.distinct()
-            if (text.isEmpty() && display.uploads.isEmpty() && downloads.isEmpty() && refs.isEmpty()) return null
+            // Only an agent's post carries artifacts, as on Desktop and iOS.
+            val artifacts = if (type != "agent") emptyList() else message.parts.filterIsInstance<ChatPart.Tool>()
+                .filter { it.toolName == "render_artifact" }.mapNotNull(ToolCard::from)
+            if (text.isEmpty() && display.uploads.isEmpty() && downloads.isEmpty() && refs.isEmpty() && artifacts.isEmpty()) return null
             val sentAt = metadata["sentAt"]?.stringValue?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: message.createdAt
             val reply = metadata["replyTo"]
             val replyTo = reply?.get("authorName")?.stringValue?.takeIf { it.isNotEmpty() }?.let { author ->
@@ -141,7 +152,7 @@ data class ChannelPost(
                 SenderAvatar.trusted(sender["avatarURL"]?.stringValue), text, display.uploads, downloads, sentAt, replyTo = replyTo, runtime = sender["agentRuntime"]?.stringValue,
                 isRecord = record,
                 inboxRequest = metadata["requestId"]?.stringValue?.takeIf { metadata["answeredIn"]?.stringValue == "inbox" && it.isNotEmpty() },
-                reactions = message.reactions, refs = refs)
+                reactions = message.reactions, refs = refs, artifacts = artifacts)
         }
 
         /** The posts still on their way: the chat has not returned them yet. */
@@ -193,7 +204,9 @@ data class ChannelPost(
                 val at = question.request.askedAt?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: Instant.MIN
                 rows += Timed(at, rows.size, ChannelItem.Question(question))
             }
-            cards.forEach { (at, card) -> rows += Timed(at, rows.size, ChannelItem.Card(card)) }
+            // A post that carries a call shows it once, under its own words.
+            val carried = posts.flatMap { post -> post.artifacts.map { it.id } }.toSet()
+            cards.filterNot { it.second.id in carried }.forEach { (at, card) -> rows += Timed(at, rows.size, ChannelItem.Card(card)) }
             val sorted = rows.sortedWith(compareBy<Timed>({ it.at }, { it.order })).map { it.item }
             return when {
                 typing.isNotEmpty() -> sorted + ChannelItem.Typing(typing)
@@ -213,6 +226,8 @@ sealed class ChannelItem {
     data class Time(override val key: String, val at: Instant) : ChannelItem()
     /** A line from the chat itself: its loop guard paused agents. */
     data class Paused(override val key: String, val text: String) : ChannelItem()
+    /** While a live voice call runs: the Bot's posts since it began wait until it ends. */
+    data object VoiceTranscriptHeld : ChannelItem() { override val key get() = "live-voice.transcript-held" }
     /** "Answered in Inbox", under the last post of a person's answers to one question card. */
     data class AnsweredInInbox(val post: ChannelPost) : ChannelItem() { override val key get() = "answered.${post.id}" }
     /** A record Nuphos left in the chat: an answer to a question, or a new owner. */

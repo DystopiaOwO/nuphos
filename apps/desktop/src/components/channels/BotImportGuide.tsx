@@ -1,66 +1,61 @@
 import { t } from '../../i18n'
 import { Button } from '../ui/button'
 
-import type { ReactNode } from 'react'
+import type { BotImportSource } from '../../api/bot-import-types'
 
-function Step({ title, action, children }: { title: string; action: ReactNode; children: string }) {
+export function BotImportGuide({
+  source,
+  busy,
+  onSave,
+}: {
+  source: BotImportSource
+  busy: boolean
+  onSave: () => void
+}) {
+  const orca = source === 'orca'
+
   return (
-    <section className="flex items-center gap-4 rounded-lg border border-line-control p-4">
-      <div className="min-w-0 flex-1 space-y-1">
-        <h3 className="font-medium">{title}</h3>
-        <p className="text-secondary">{children}</p>
-      </div>
-      {action}
-    </section>
+    <div className="divide-y divide-line-control">
+      <section className="flex items-center gap-4 pb-3">
+        <div className="min-w-0 flex-1">
+          <h3 className="font-medium">
+            {orca ? t('Export from Orca') : t('Export from Grok Bot')}
+          </h3>
+          <p className="text-secondary">
+            {orca
+              ? t('Run this skill in Orca and ask it for a Nuphos Bot bundle.')
+              : t('Add this skill to a helper in Grok Bot and ask it for a Nuphos Bot bundle.')}
+          </p>
+        </div>
+        <Button variant="secondary" disabled={busy} onClick={onSave}>
+          {t('Save skill')}
+        </Button>
+      </section>
+      <section className="pt-3">
+        <h3 className="font-medium">{t('Choose the ZIP')}</h3>
+        <p className="text-secondary">{t('Nothing is created until you review it.')}</p>
+      </section>
+    </div>
   )
 }
 
-export function BotImportGuide({
-  busy,
-  blocked,
-  runtime,
+export function BotImportUploadNote({
+  source,
   server,
-  onSave,
-  onChoose,
 }: {
-  busy: boolean
-  blocked: boolean
-  runtime: ReactNode
+  source: BotImportSource
   server: string
-  onSave: () => void
-  onChoose: () => void
 }) {
   return (
-    <>
-      <Step
-        title={t('1. Prepare an export in Grok Bot')}
-        action={
-          <Button variant="secondary" disabled={busy} onClick={onSave}>
-            {t('Save skill')}
-          </Button>
-        }
-      >
-        {t(
-          'Save this skill, add it to a temporary helper in Grok Bot, then ask it to prepare a Nuphos Bot bundle. Choose which Bots, chats and files to include. You will reconnect accounts in Nuphos.',
-        )}
-      </Step>
-      <Step
-        title={t('2. Choose the ZIP')}
-        action={
-          <Button disabled={busy || blocked} onClick={onChoose}>
-            {busy ? t('Reading export…') : t('Choose ZIP…')}
-          </Button>
-        }
-      >
-        {t('Pick the ZIP from Grok Bot. You review everything before anything is created.')}
-      </Step>
-      {runtime}
-      <p className="text-xs text-tertiary">
-        {t('Uploads go to {server}.', { server })}{' '}
-        {t(
-          'The preview expires after 30 minutes. Existing sign-ins, connector access and full chat history are not transferred.',
-        )}
-      </p>
-    </>
+    <p className="text-xs text-tertiary">
+      {source === 'orca'
+        ? `${t('Uploads to {server}. The preview expires after 30 minutes.', { server })} ${t(
+            'Only Bot settings are imported — not chat history, native to-dos, run history or sign-ins.',
+          )}`
+        : t(
+            "Uploads to {server}. The preview expires after 30 minutes. Sign-ins, connector access and full chat history don't transfer.",
+            { server },
+          )}
+    </p>
   )
 }

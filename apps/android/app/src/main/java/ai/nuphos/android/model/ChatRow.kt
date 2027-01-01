@@ -87,6 +87,11 @@ sealed class ChatRow {
             return prompt.takeIf { it.isNotEmpty() }?.let { FailedTurn("interrupted.${reply.id}.${failure.id}", it) }
         }
 
+        /** The row that shows a person's message, sent on its own or into a running turn, or an answer's first text. */
+        fun rowId(rows: List<ChatRow>, messageId: String): String? =
+            (rows.firstOrNull { it.id == "user.$messageId" || it.id == "steering.$messageId" || it.id == "event.$messageId" }
+                ?: rows.firstOrNull { it is AssistantText && it.messageId == messageId })?.id
+
         /** Tools the desktop never renders as a row. */
         private fun isHidden(tool: ChatPart.Tool) = tool.toolName == "skill" || tool.isQuestionCard
 
@@ -138,6 +143,9 @@ sealed class ChatRow {
             shownReactions: (ChatMessage) -> List<MessageReaction> = { it.reactions },
         ): List<ChatRow> {
             val rows = mutableListOf<ChatRow>()
+            // A refusal calls the computer offline whichever it is: say why the agent is not there instead.
+            @Suppress("NAME_SHADOWING")
+            val error = if (presence is ComputerPresence.Unavailable && error == Words(R.string.convtext_runtime_offline)) presence.reason else error
             // Only a citation a row actually shows hides the card: a part still streaming stays Markdown.
             val cited = messages.withIndex().filter { it.value.role == ChatMessage.Role.Assistant }.flatMap { (index, message) ->
                 message.parts.filterIsInstance<ChatPart.Text>().filterNot { streaming(isStreaming && index == messages.lastIndex, it) }
@@ -171,9 +179,8 @@ sealed class ChatRow {
                         }
                         val display = TransferUpload.display(message.parts)
                         val text = display.text
-                        val pictures = if (display.uploads.isNotEmpty()) emptyList() else message.parts.mapNotNull { part ->
-                            (part as? ChatPart.File)?.takeIf { it.mediaType.startsWith("image/") }
-                        }
+                        val pictures = message.parts.filterIsInstance<ChatPart.File>().filter { it.mediaType.startsWith("image/") }
+                        val uploads = display.uploadsBeside(pictures)
                         val images = pictures.map { it.url }
                         val answered = if (sender?.id == AnsweredQuestion.SENDER && sender.isEvent) AnsweredQuestion.all(message, text, messages) else null
                         if (answered != null) {
@@ -182,8 +189,8 @@ sealed class ChatRow {
                             rows += answered.mapIndexed { at, question ->
                                 Answered("answered.${message.id}.$at", if (at == answered.lastIndex) question.copy(waiting = note) else question)
                             }
-                        } else if (text.isNotEmpty() || images.isNotEmpty() || display.uploads.isNotEmpty()) {
-                            val user = User("user.${message.id}", message.id, text, images, display.uploads, sender, reactable && sender?.isEvent != true, pictures.map { it.filename })
+                        } else if (text.isNotEmpty() || images.isNotEmpty() || uploads.isNotEmpty()) {
+                            val user = User("user.${message.id}", message.id, text, images, uploads, sender, reactable && sender?.isEvent != true, pictures.map { it.filename })
                             rows += if (sender?.isEvent == true) Event("event.${message.id}", user) else user
                             if (sender?.isEvent != true) reactionRow(message, mine = true)
                         }
@@ -222,6 +229,7 @@ sealed class ChatRow {
             else if (!isStreaming && !runtimeTurnActive && !sendQueued) when (presence) {
                 // Said before the message goes, with the way on: another runtime.
                 ComputerPresence.Offline -> rows += Hint("runtime-offline", Words(R.string.convtext_runtime_offline), true)
+                is ComputerPresence.Unavailable -> rows += Hint("runtime-offline", presence.reason, true)
                 // Sending resumes a paused Box, so nothing points away from it.
                 is ComputerPresence.Paused -> rows += Hint("runtime-paused", Words(R.string.convtext_runtime_paused, presence.label), false)
                 // A starting Box comes online by itself, so nothing points away from it either.

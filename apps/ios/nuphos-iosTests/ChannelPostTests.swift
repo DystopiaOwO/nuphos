@@ -19,10 +19,14 @@ enum ChannelPostTests {
         readsAndQuotesReplies()
         readsInboxAnswersAsTheAnswerersPosts()
         marksTheLastAnswerOfEachInboxCard()
+        keepsTheAskedBubble()
+        keepsChatAnswersAsReplies()
         readsBotPresence()
         showsTheBackendsSentenceForABotThatCannotReply()
         offersOnlyMyBotsNotHereYet()
+        offersTeammatesPublicBotsNotHereYet()
         saysWhatLeavingDoes()
+        carriesAnArtifactAndShowsItOnce()
         print("Chat posts, runs, sending and timeline passed")
     }
 
@@ -94,7 +98,8 @@ enum ChannelPostTests {
         #expect(post.inboxRequest == "req-1")
         // Answered on the card in the chat: an answer post too, but not one from the Inbox.
         let inChat = ChannelPost(answer("a2", by: person("me", "Bruce"), request: "req-1", answer: "x", answeredIn: nil))!
-        #expect(inChat.inboxRequest == nil && inChat.replyTo == ChannelReply(id: nil, authorName: "Scribe", text: "Ship it?"))
+        // Its quote names the request, so a tap reaches the answered card.
+        #expect(inChat.inboxRequest == nil && inChat.replyTo == ChannelReply(id: "req-1", authorName: "Scribe", text: "Ship it?"))
     }
 
     private static func marksTheLastAnswerOfEachInboxCard() {
@@ -113,6 +118,43 @@ enum ChannelPostTests {
         #expect(rows[3].item == .answeredInInbox(posts[1]) && rows[5].item == .answeredInInbox(posts[2]))
         // One bubble per question: the answerer's face and name only on the first.
         #expect(firsts(ChannelPost.items(posts: posts, events: [], typing: [])) == ["a1", "b1"])
+    }
+
+    /// After a relaunch the records alone bring back each card's bubble, once, where it was asked.
+    private static func keepsTheAskedBubble() {
+        let me = person("me", "Bruce")
+        let posts = ["a1", "a2"].enumerated().map { index, id in
+            var record = answer(id, by: me, request: "req-1", answer: "Yes", question: "Part \(index)?", answeredIn: nil)
+            if case .object(var metadata) = record.metadata {
+                metadata["askedCard"] = .object(["question": .string("Plan the launch"), "at": .string("2020-01-01T00:00:00.000Z")])
+                record.metadata = .object(metadata)
+            }
+            return ChannelPost(record)!
+        }
+        let rows = ChannelPost.items(posts: posts, events: [], typing: [])
+        #expect(rows.map(\.id).filter { $0.hasPrefix("resolved.") } == ["resolved.req-1"], "\(rows.map(\.id))")
+        #expect(rows.first?.item == .answeredQuestion("Plan the launch"))
+        #expect(posts.allSatisfy { $0.replyTo?.id == "req-1" })
+    }
+
+    /// Recorded answers replace the local placeholder and keep their original quotes.
+    private static func keepsChatAnswersAsReplies() {
+        let me = person("me", "Bruce")
+        let posts = [
+            ChannelPost(answer("a1", by: me, request: "req-1", answer: "Friday (Recommended), Monday", question: "When? Soon.", answeredIn: nil))!,
+            ChannelPost(answer("a2", by: me, request: "req-1", answer: "Staging", question: "Where?", answeredIn: nil))!,
+            ChannelPost(message("p", sender: me, parts: [text("Thanks")]))!,
+        ]
+        let sent = SubmittedAnswer(id: "req-1", lines: [.init(question: "When?", answer: "Friday")], at: posts[0].sentAt)
+        let rows = ChannelPost.items(posts: posts, events: [], typing: [], submitted: [sent])
+        #expect(rows.map(\.id) == ["time.a1", "post.a1", "post.a2", "post.p"])
+        guard case .post(let first, _) = rows[1].item else { Issue.record("Missing reply"); return }
+        #expect(first.replyTo?.text == "When? Soon.")
+        #expect(first.chatRequest == "req-1")
+        #expect(first.replyTo?.id == "req-1")
+
+        let waiting = ChannelPost.items(posts: [posts[2]], events: [], typing: [], submitted: [sent])
+        #expect(waiting.contains { $0.id == "post.submitted.req-1.0" })
     }
 
     private static func readsPeopleAgentsAndFiles() {
@@ -259,7 +301,7 @@ enum ChannelPostTests {
             (#"{"state":"busy"}"#, .ready, "Busy"),
             (#"{"state":"offline","reason":"computer_offline"}"#, .down, "Offline"),
             (#"{"state":"offline","reason":"sign_in_required"}"#, .waiting, "Needs sign-in"),
-            (#"{"state":"offline","reason":"usage_limit","resetsAt":"2026-11-23T00:00:00Z"}"#, .waiting, "Out of usage"),
+            (#"{"state":"offline","reason":"usage_limit","resetsAt":"2026-11-23T00:00:00Z"}"#, .down, "Out of usage"),
             (#"{"state":"offline","reason":"runtime_deleted"}"#, .down, "Unavailable"),
         ]
         for (json, tone, word) in cases {
@@ -274,6 +316,11 @@ enum ChannelPostTests {
         #expect(BotPresence.offlineStrip([online, away], botId: "atlas") == nil)
         #expect(BotPresence.offlineStrip([away], botId: "scribe")?.hasPrefix("The computer running this runtime is offline") == true)
         #expect(BotPresence.offlineStrip([online, agent("x", cases[3].0)], botId: "x") == nil)
+
+        // #8830: a connected computer without the agent says why, in the backend's words.
+        let gone = agent("quill", #"{"state":"offline","reason":"agent_unavailable","message":"Codex is not installed on this computer."}"#)
+        #expect(BotPresence.offlineStrip([gone], botId: "quill") == "Codex is not installed on this computer.")
+        #expect(BotPresence.offlineStrip([gone], botId: nil) == nil)
     }
 
     /// #7214: the backend words why; a backend older than that gets one plain sentence.
@@ -303,6 +350,35 @@ enum ChannelPostTests {
         let addable = bots.addable(to: here)
         #expect(addable.map(\.sessionId) == ["atlas"])
         #expect(addable[0].presence?.tag.tone == .down)
+    }
+
+    private static func offersTeammatesPublicBotsNotHereYet() {
+        let json = #"[{"id":"me","name":"Me","email":"me@example.com","bots":[{"sessionId":"scribe","name":"Scribe","avatar":"07","public":true}]},{"id":"riley","name":"Riley Chen","email":"rc@example.com","bots":[{"sessionId":"atlas","name":"Atlas","avatar":"03","public":true},{"sessionId":"diary","name":"Diary","avatar":"04","public":false},{"sessionId":"here","name":"Here","avatar":"05","public":true}]}]"#
+        let directory = try! JSONDecoder().decode([TeamDirectoryMember].self, from: Data(json.utf8))
+        let here = [ChannelAgent(sessionId: "here", title: "Here", ownerId: "riley")]
+        let bots = directory.teammateBots(viewerId: "me", notIn: here)
+        #expect(bots == [TeammateBot(id: "atlas", name: "Atlas · Riley Chen", email: "rc@example.com")])
+        // New Group Chat's search finds it by its name, its owner's name and their email.
+        for search in ["", "atlas", " riley ", "RC@example"] {
+            #expect(bots.filter { InviteRows.matches(search, $0.name, $0.email) } == bots, "\(search)")
+        }
+        #expect(!bots.contains { InviteRows.matches("morgan", $0.name, $0.email) })
+        #expect(directory.teammateBots(viewerId: nil, notIn: []).isEmpty)
+    }
+
+    private static func carriesAnArtifactAndShowsItOnce() {
+        let report = JSONValue.object([
+            "type": .string("tool-render_artifact"), "toolCallId": .string("call-1"), "state": .string("output-available"),
+            "input": .object(["artifactId": .string("report"), "title": .string("Latency report"),
+                              "kind": .string("html"), "content": .string("<h1>Latency</h1>")]),
+        ])
+        let post = ChannelPost(message("m1", sender: agent, parts: [report]))!
+        #expect(post.artifacts == [.artifact(id: "call-1", title: "Latency report", kind: "html", content: "<h1>Latency</h1>")])
+        // A person's message cannot bring one.
+        #expect(ChannelPost(message("m2", sender: person("me", "Bruce"), parts: [report])) == nil)
+        // The Bot's own turn made the same call: the post's card is the only one.
+        let items = ChannelPost.items(posts: [post], events: [], typing: [], cards: [(at: .now, card: post.artifacts[0])])
+        #expect(!items.contains { $0.id == "card.call-1" })
     }
 
     private static func saysWhatLeavingDoes() {

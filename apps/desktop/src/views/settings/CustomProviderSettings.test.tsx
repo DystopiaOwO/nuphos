@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { mock, test } from 'bun:test'
 import { Window } from 'happy-dom'
 import { act, createElement } from 'react'
@@ -41,6 +42,8 @@ const { CustomProviderSettings } = await import('./CustomProviderSettings')
 // What the main process answers a test or a save with, set per test.
 let check: unknown = null
 let refusal: Error | null = null
+// What another computer answers for its agent's provider; undefined when it cannot.
+let remote: Record<string, unknown> | null | undefined
 
 const AGENT = { available: true, online: true, cli: { installed: true, loggedIn: true } }
 const HERE = {
@@ -59,12 +62,32 @@ function codex(local: Partial<NonNullable<RuntimeInstance['local']>>): RuntimeIn
   } as RuntimeInstance
 }
 
-async function render(instance: RuntimeInstance) {
+/** Lets another computer's answer arrive. */
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)))
+
+async function render(instance: RuntimeInstance, takesOne = true) {
   const dom = new Window()
   const calls: unknown[][] = []
 
   Object.assign(dom, {
     api: {
+      boxCustomProvider: async (...args: unknown[]) => {
+        calls.push(['read', ...args])
+        if (remote === undefined) throw new Error('HTTP 404')
+
+        return remote
+      },
+      boxCheckCustomProvider: async (...args: unknown[]) => {
+        calls.push(['check', ...args])
+
+        return check
+      },
+      boxSetCustomProvider: async (...args: unknown[]) => {
+        calls.push(['save', ...args])
+        const { apiKey, ...value } = (args[3] ?? {}) as { apiKey?: string }
+
+        remote = args[3] ? { ...value, hasKey: Boolean(apiKey) } : null
+      },
       localRuntimeCheckCustomProvider: async (provider: string, value: unknown) => {
         calls.push(['check', provider, value])
 
@@ -85,6 +108,7 @@ async function render(instance: RuntimeInstance) {
   for (const [key, value] of Object.entries({
     window: dom,
     document: dom.document,
+    Event: dom.Event,
     HTMLElement: dom.HTMLElement,
     Element: dom.Element,
     Node: dom.Node,
@@ -97,7 +121,16 @@ async function render(instance: RuntimeInstance) {
   dom.document.body.append(container)
   const root = createRoot(container as unknown as HTMLElement)
 
-  await act(() => root.render(createElement(CustomProviderSettings, { instance })))
+  await act(() =>
+    root.render(
+      createElement(
+        QueryClientProvider,
+        { client: new QueryClient() },
+        createElement(CustomProviderSettings, { teamId: 't1', instance, remote: takesOne }),
+      ),
+    ),
+  )
+  await settle()
 
   return { dom, container, calls, unmount: () => act(() => root.unmount()) }
 }
@@ -251,8 +284,9 @@ test('a saved provider whose key cannot be read says so', async () => {
   }
 })
 
-test('only a runtime this computer lists has one', async () => {
+test('a runtime this computer does not list has one only once its own computer answers', async () => {
   broadcast(HERE)
+  remote = undefined
   for (const instance of [
     codex({ deviceId: 'elsewhere' }),
     codex({ ownerUserId: 'someone-else' }),
@@ -307,6 +341,13 @@ test('the form checks the URL as it is typed, tests it, and keeps a refusal in p
     await act(async () => button(container, 'Test connection')?.click())
     assert.ok(container.textContent?.includes('Reached gw.example in 212 ms'))
     assert.ok(container.querySelector('pre')?.textContent?.includes('404 Not Found'))
+    const request = 'POST /responses → 302 Found → https://other.example'
+
+    check = { ...check, failure: { reason: 'redirect', request } }
+    await act(async () => button(container, 'Test connection')?.click())
+    assert.ok(container.textContent?.includes('This URL redirects to another address.'))
+    assert.equal(container.textContent?.includes('Key accepted'), false)
+    assert.equal(container.querySelector('pre')?.textContent, request)
     refusal = Object.assign(new Error('No credential store.'), {
       code: 'custom_provider_not_saved',
     })
@@ -316,4 +357,85 @@ test('the form checks the URL as it is typed, tests it, and keeps a refusal in p
     refusal = null
     await unmount()
   }
+})
+
+test('a redirect from an Azure resource points at the resource name, not a base URL', async () => {
+  const baseUrl = 'https://acme-openai.openai.azure.com'
+
+  broadcast({
+    ...HERE,
+    customProviders: { codex: { baseUrl, models: ['gpt-deployment'], type: 'azure' } },
+  })
+  const { container, unmount } = await render(codex({}))
+
+  try {
+    await act(async () => button(container, 'Edit')?.click())
+    check = {
+      host: 'acme-openai.openai.azure.com',
+      reached: true,
+      ms: 212,
+      failure: { reason: 'redirect', request: 'GET /openai/v1/models → 302 Found' },
+    }
+    await act(async () => button(container, 'Test connection')?.click())
+    assert.ok(
+      container.textContent?.includes(
+        'This resource redirects to another address. Check the resource name.',
+      ),
+    )
+    assert.equal(container.textContent?.includes('This URL redirects'), false)
+  } finally {
+    await unmount()
+  }
+})
+
+test('an agent on another computer is read, tested and saved through its own computer', async () => {
+  broadcast(HERE)
+  remote = null
+  check = { host: 'gw.example', reached: true, ms: 80 }
+  const box = codex({ deviceId: 'box', instanceId: 'i2', online: true })
+  const { dom, container, calls, unmount } = await render(box)
+  const input = (selector: string) =>
+    container.querySelector(selector) as unknown as HTMLInputElement
+  const value = { baseUrl: 'https://gw.example/v1', models: ['model-a'], apiKey: 'sk-fictional' }
+
+  try {
+    await act(async () => button(container, 'Set up')?.click())
+    await act(async () => {
+      type(dom, input('input[type="url"]'), value.baseUrl)
+      type(dom, input('input[type="password"]'), value.apiKey)
+      type(dom, input('textarea'), 'model-a')
+    })
+    await act(async () => button(container, 'Test connection')?.click())
+    assert.ok(container.textContent?.includes('Reached gw.example'))
+    await act(async () => {
+      container
+        .querySelector('form')
+        ?.dispatchEvent(new dom.Event('submit', { bubbles: true, cancelable: true }) as never)
+    })
+    await settle()
+    // Saved there, then read back from there.
+    assert.deepEqual(calls, [
+      ['read', 'box', 't1', 'i2'],
+      ['check', 'box', 't1', 'i2', value],
+      ['save', 'box', 't1', 'i2', value],
+      ['read', 'box', 't1', 'i2'],
+    ])
+    assert.ok(container.textContent?.includes('gw.example · model-a'))
+    await act(async () => button(container, 'Remove')?.click())
+    await settle()
+    assert.deepEqual(calls[4], ['save', 'box', 't1', 'i2', null])
+    assert.ok(button(container, 'Set up'))
+  } finally {
+    await unmount()
+  }
+})
+
+test('another computer that takes none from here is not asked', async () => {
+  broadcast(HERE)
+  remote = null
+  const { container, calls, unmount } = await render(codex({ deviceId: 'box' }), false)
+
+  assert.equal(container.textContent, '')
+  assert.deepEqual(calls, [])
+  await unmount()
 })

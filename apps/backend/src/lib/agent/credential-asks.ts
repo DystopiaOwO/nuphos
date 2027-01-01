@@ -11,10 +11,12 @@ import { agentConversations } from './db/shared'
 import { openInputRequests, resolveInputRequest } from './db/pending-decision'
 import { systemSender } from './message-metadata'
 import { CONNECTABLE_PROVIDERS, isConnectableProvider } from './tools-skilled/decision-tools'
+import { usableOwnProviders } from './usable-credentials'
 
 import type { AgentConversation, AgentCredentialAccess } from './db'
 import type { InputRequest } from './db/pending-decision'
 import type { SelectionKey } from '@/lib/claude-code-preview/credential-lister'
+import type { PersonalCredentialProvider } from '@/models'
 
 export type AddedCredentialIds = Partial<Record<SelectionKey | 'mcpServerIds', string[]>>
 
@@ -36,15 +38,23 @@ export function addedCredentialIds(
   return added
 }
 
-/** The providers of `request` that `added` selects; a personal credential's id is its provider. */
-export function selectedProviders(request: InputRequest, added: AddedCredentialIds): string[] {
+/**
+ * The providers of `request` that `added` selects; a personal credential's id is its provider.
+ * One asked for as `another` account also needs to be in `joined`, those with a new account.
+ */
+export function selectedProviders(
+  request: InputRequest,
+  added: AddedCredentialIds,
+  joined: ReadonlySet<string> = new Set(),
+): string[] {
   // An exact own credential is answered only by selecting it, never by a team binding.
   if (request.credentials?.length) {
     return request.credentials
       .filter((ref) =>
         ref.provider === 'mcp'
           ? Boolean(added.mcpServerIds?.some((id) => id.toLowerCase() === ref.id.toLowerCase()))
-          : Boolean(added.personalCredentialIds?.includes(ref.id)),
+          : Boolean(added.personalCredentialIds?.includes(ref.id)) &&
+            (!ref.another || joined.has(ref.id)),
       )
       .map((ref) => `${ref.provider} ${ref.id}`)
   }
@@ -78,6 +88,46 @@ export async function answerCredentialAsks(sessionId: string, added: AddedCreden
   const heirs = await credentialHeirs(conversation).catch(() => [sessionId])
 
   await Promise.all(heirs.map((heir) => answerAsksIn(heir, added)))
+}
+
+/**
+ * Answers open questions for the member's own credential once they (re)connect one that is
+ * already selected, which no selection save would report as added.
+ */
+export async function answerOwnSignInAsks(
+  userId: string,
+  provider: PersonalCredentialProvider,
+): Promise<void> {
+  try {
+    const conversations = await agentConversations()
+      .find({
+        userId,
+        inputRequests: {
+          $elemMatch: {
+            status: 'open',
+            credentials: { $elemMatch: { provider: 'personal', id: provider } },
+          },
+        },
+      })
+      .toArray()
+
+    for (const conversation of conversations) {
+      // One unreadable conversation must not leave the others unanswered.
+      const usable = await usableOwnProviders(conversation).catch((error: unknown) => {
+        logError('agent.pending_decision.own_sign_in_failed', error, {
+          session_id: conversation.sessionId,
+          provider,
+        })
+
+        return new Set<string>()
+      })
+
+      if (!usable.has(provider)) continue
+      await answerAsksIn(conversation.sessionId, { personalCredentialIds: [provider] }, true)
+    }
+  } catch (error) {
+    logError('agent.pending_decision.own_sign_in_failed', error, { provider })
+  }
 }
 
 /**
@@ -122,7 +172,8 @@ export async function answerCustomMcpSignInAsks(
   }
 }
 
-async function answerAsksIn(sessionId: string, added: AddedCredentialIds) {
+/** `exactOnly` leaves alone the questions any access answers: a sign-in selects nothing new. */
+async function answerAsksIn(sessionId: string, added: AddedCredentialIds, exactOnly = false) {
   try {
     const conversation = await getConversationBySessionId(sessionId)
 
@@ -131,7 +182,11 @@ async function answerAsksIn(sessionId: string, added: AddedCredentialIds) {
     const providers = new Set<string>()
 
     for (const request of openInputRequests(conversation)) {
-      const selected = selectedProviders(request, added)
+      const joined = request.credentials?.some((ref) => ref.provider === 'personal' && ref.another)
+        ? await usableOwnProviders(conversation, new Date(request.askedAt))
+        : undefined
+      const selected =
+        exactOnly && !request.credentials?.length ? [] : selectedProviders(request, added, joined)
 
       // Only the call that resolves it wakes the agent, so a question wakes it once.
       if (
@@ -175,7 +230,7 @@ async function wake(
         `so your question is answered (requestId ${answered.join(', ')}). ` +
         'Call list_credentials to see them, then continue the task.',
       'agent.resource',
-      systemSender('nuphos:credentials', 'Nuphos'),
+      systemSender({ kind: 'nuphos', subkind: 'credentials' }, 'Nuphos'),
     )
 
     await run

@@ -7,9 +7,11 @@ import * as composioClient from '@/lib/composio'
 import { mintPreviewMcpToken } from '@/lib/claude-code-preview/mcp-token'
 import { AppError } from '@/lib/errors'
 import { composioToolProvider } from '@/lib/personal-credentials/composio'
+import { accountKeyOf } from '@/lib/personal-credentials/account-key'
 import { useAgentDb } from '@/lib/test/doubles/agent-db'
 import { useAuthMiddleware } from '@/lib/test/doubles/auth-middleware'
 import { useByosSecrets } from '@/lib/test/doubles/byos-secrets'
+import { useHeldAccounts } from '@/lib/test/doubles/held-accounts'
 import { useIdentity } from '@/lib/test/doubles/identity'
 import { useModels } from '@/lib/test/doubles/models'
 import { useTokenRevocation } from '@/lib/test/doubles/token-revocation'
@@ -23,6 +25,18 @@ import type { Context, Next } from 'hono'
 
 // Gmail and Google Drive through Nuphos's Composio project, for teams without
 // their own Google OAuth client. Composio's API is mocked: no key is used.
+/** What the handouts noted, as [conversation, account]; `noteFails` breaks the write. */
+let noted: [string, string][] = []
+let noteFails = false
+
+useHeldAccounts({
+  handOut: async (sessionId, given) => {
+    if (noteFails) throw new Error('write failed')
+    noted.push([sessionId, given.account])
+
+    return given
+  },
+})
 useTokenRevocation({ isTokenRevoked: async () => false, inheritRevocation: async () => false })
 
 type Doc = Record<string, unknown>
@@ -55,17 +69,29 @@ function collection(rows: Doc[]) {
 
       return Promise.resolve(index < 0 ? null : rows.splice(index, 1)[0])
     },
-    findOneAndUpdate: (filter: Doc, update: { $set: Doc; $unset: Doc; $setOnInsert: Doc }) => {
+    findOneAndUpdate: (
+      filter: Doc,
+      update: { $set: Doc; $unset?: Doc; $setOnInsert?: Doc },
+      options?: { upsert?: boolean; returnDocument?: 'before' | 'after' },
+    ) => {
       const doc = rows.find((row) => matches(row, filter))
       const before = doc ? { ...doc } : null
 
       if (doc) Object.assign(doc, update.$set)
-      else rows.push({ ...filter, ...update.$setOnInsert, ...update.$set })
+      else if (options?.upsert) rows.push({ ...filter, ...update.$setOnInsert, ...update.$set })
+      else return Promise.resolve(null)
       const row = doc ?? rows.at(-1)!
 
-      for (const key of Object.keys(update.$unset)) delete row[key]
+      for (const key of Object.keys(update.$unset ?? {})) delete row[key]
 
-      return Promise.resolve(before)
+      return Promise.resolve(options?.returnDocument === 'after' ? (doc ?? null) : before)
+    },
+    deleteOne: (filter: Doc) => {
+      const index = rows.findIndex((doc) => matches(doc, filter))
+
+      if (index >= 0) rows.splice(index, 1)
+
+      return Promise.resolve({ deletedCount: index < 0 ? 0 : 1 })
     },
   }
 }
@@ -92,6 +118,8 @@ useIdentity({
 const fakeSeal = (plaintext: string) => ({ plaintext }) as unknown as EncryptedSecret
 
 useByosSecrets({
+  decryptGoogleOAuthClientSecret: (e: EncryptedSecret) =>
+    (e as unknown as { plaintext: string }).plaintext,
   encryptLinearSecret: fakeSeal,
   decryptLinearSecret: (e: EncryptedSecret) => (e as unknown as { plaintext: string }).plaintext,
 })
@@ -286,6 +314,8 @@ const connection = (userId: string, provider: string, id: string, teamId = TEAM)
 })
 
 beforeEach(() => {
+  noted = []
+  noteFails = false
   Object.assign(config.byos.composio, COMPOSIO)
   teamClient = null
   accountStatus = 'ACTIVE'
@@ -523,6 +553,15 @@ describe('agents running tools through Composio', () => {
         },
       },
     ])
+    expect(noted).toEqual([['conv-1', accountKeyOf(saved[0] as never)]])
+  })
+
+  test('runs nothing when the account cannot be noted', async () => {
+    noteFails = true
+    const res = await execute(await turn('owner', true), { tool: 'GMAIL_FETCH_EMAILS' })
+
+    expect(res.status).toBe(500)
+    expect(requests.filter((r) => r.path.startsWith('/tools/execute/'))).toEqual([])
   })
 
   test('an argument the tool does not declare is refused instead of silently dropped', async () => {
@@ -592,10 +631,25 @@ describe('agents running tools through Composio', () => {
     )
   })
 
-  test('a direct OAuth account of the same member never takes part in execute', async () => {
+  test('the same account connected directly leaves execute only the connection named', async () => {
+    const kept = connection('owner', 'gmail', 'ca_kept')
     const { composioAccountId: _, ...direct } = connection('owner', 'gmail', 'direct')
 
-    saved.push(direct)
+    saved.splice(0, saved.length, kept, direct)
+    const token = await turn('owner', true)
+
+    expect((await execute(token, { tool: 'GMAIL_FETCH_EMAILS' })).status).toBe(404)
+    expect(requests).toHaveLength(0)
+
+    const connectionId = kept._id.toHexString()
+
+    expect((await execute(token, { tool: 'GMAIL_FETCH_EMAILS', connectionId })).status).toBe(200)
+  })
+
+  test('another account connected directly never takes part in execute', async () => {
+    const { composioAccountId: _, ...direct } = connection('owner', 'gmail', 'direct')
+
+    saved.push({ ...direct, login: 'other@example.com' })
 
     const res = await execute(await turn('owner', true), { tool: 'GMAIL_FETCH_EMAILS' })
 
@@ -679,6 +733,14 @@ describe('agents running tools through Composio', () => {
     expect((await execute('not-a-token', { tool: 'GMAIL_FETCH_EMAILS' })).status).toBe(403)
     expect(requests).toHaveLength(0)
   })
+
+  test('a turn acting for a teammate gets nothing, even one not sent as their message', async () => {
+    const res = await execute(await turn('teammate', false), { tool: 'GMAIL_FETCH_EMAILS' })
+
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual({ code: 'personal_credential_owner_only' })
+    expect(requests).toHaveLength(0)
+  })
 })
 
 const MICROSOFT = ['outlook', 'outlook-calendar', 'onedrive', 'microsoft-teams']
@@ -740,6 +802,21 @@ describe('connecting a Microsoft account through Composio', () => {
   const outlookAccount = (id: string) => ({
     ...connection('alice', 'outlook', id),
     login: 'alice@outlook.test',
+  })
+
+  // The stand-in's Teams profile answers without an email, so that login is the placeholder.
+  test.each([
+    { provider: 'outlook', existing: 'work@contoso.test', added: 'alice@outlook.test' },
+    { provider: 'microsoft-teams', existing: 'Microsoft account', added: 'Microsoft account' },
+  ])('adding a second $provider account keeps the first', async (row) => {
+    saved.push({ ...connection('alice', row.provider, 'ca_old'), login: row.existing })
+
+    expect((await connect(row.provider)).status).toBe(200)
+    expect(saved).toEqual([
+      expect.objectContaining({ login: row.existing, composioAccountId: 'ca_old' }),
+      expect.objectContaining({ login: row.added, composioAccountId: 'ca_new' }),
+    ])
+    expect(requests.filter((r) => r.method === 'DELETE')).toHaveLength(0)
   })
 
   test('claiming records the mailbox address and keeps only the Composio account id', async () => {

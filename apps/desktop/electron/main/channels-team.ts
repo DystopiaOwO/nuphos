@@ -74,8 +74,8 @@ export const teamChannels = {
   ) => atlas.listRuntimeFiles(teamId, runtimeId, sessionId, path),
   'atlas:getRuntimeModelConfig': (_e: unknown, ...args: [string, string, Record<string, string>]) =>
     atlas.getRuntimeModelConfig(...args),
-  'atlas:requestRuntimeUpdate': (_e: unknown, teamId: string, runtimeId: string) =>
-    atlas.requestRuntimeUpdate(teamId, runtimeId),
+  'atlas:requestRuntimeUpdate': (_e: unknown, teamId: string, runtimeId: string, target?: string) =>
+    atlas.requestRuntimeUpdate(teamId, runtimeId, target),
   'atlas:getRuntimeInstanceStatus': (
     _e: unknown,
     teamId: string,
@@ -124,8 +124,12 @@ export const teamChannels = {
     atlas.archGetDiagram(teamId, diagramId),
   'arch:createDiagram': (_e: unknown, teamId: string, name: string) =>
     atlas.archCreateDiagram(teamId, name),
-  'arch:saveDiagram': (_e: unknown, teamId: string, diagramId: string, patch: unknown) =>
-    atlas.archSaveDiagram(teamId, diagramId, patch),
+  'arch:saveDiagram': (
+    _e: unknown,
+    teamId: string,
+    diagramId: string,
+    patch: { updatedAt?: string },
+  ) => atlas.archSaveDiagram(teamId, diagramId, patch),
   'arch:deleteDiagram': (_e: unknown, teamId: string, diagramId: string) =>
     atlas.archDeleteDiagram(teamId, diagramId),
   ...dashboardChannels,
@@ -152,6 +156,8 @@ export const teamChannels = {
     atlas.setTeamAvatar(teamId, image),
   'atlas:setTeamEmailDomainDiscovery': (_e: unknown, teamId: string, enabled: boolean) =>
     atlas.setTeamEmailDomainDiscovery(teamId, enabled),
+  'atlas:setTeamAgentMemory': (_e: unknown, teamId: string, enabled: boolean) =>
+    atlas.setTeamAgentMemory(teamId, enabled),
   'atlas:setTeamAgentRuntime': (_e: unknown, teamId: string, runtime: AgentProvider) =>
     atlas.setTeamAgentRuntime(teamId, runtime),
   'atlas:listDiscoverableTeams': () => atlas.listDiscoverableTeams(),

@@ -13,6 +13,7 @@ import { createMessageMetadata } from '@/lib/agent/message-attribution'
 import { grantConnectorChange, revokeConnectorChange } from '@/lib/byos/connector-grants'
 import { AppError } from '@/lib/errors'
 import { getTeamMembership } from '@/lib/identity'
+import { isEnvelope } from '@/lib/identity/encryption'
 import { requireRecentVerification } from '@/lib/identity/step-up'
 import { logEvent } from '@/lib/observability'
 
@@ -21,7 +22,15 @@ import type { AuthVariables } from '@/middleware/auth'
 import type { Context } from 'hono'
 
 const choices = z.array(z.string().trim().min(1).max(300)).max(10)
-const text = z.string().trim().min(1).max(8_000)
+
+/** Up to `max` characters, or that many sealed: 3 bytes each at most, in base64url. */
+const words = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(4 * max + 100)
+    .refine((value) => value.length <= max || isEnvelope(value))
+const text = words(8_000).refine(Boolean)
 const answerBody = z
   .object({
     choices: choices.optional(),
@@ -36,7 +45,7 @@ const answerBody = z
   .refine((answer) => answer.choices?.length || answer.text || answer.questions?.length)
 const resolveBody = z.object({
   resolution: z.enum(['answered', 'dismissed']),
-  reason: z.string().trim().max(1_000).optional(),
+  reason: words(1_000).optional(),
 })
 const SNOOZE_MAX_MS = 30 * 24 * 3_600_000
 const snoozeBody = z.object({ until: z.string().datetime({ offset: true }).nullable() })
@@ -136,13 +145,19 @@ agent.post('/conversations/:sessionId/decisions/:requestId/answer', async (c) =>
   if (!answer.success || requestId.length > 200)
     throw new AppError(400, 'invalid_request', 'An answer needs choices, text or questions')
   const { sender } = await createMessageMetadata(userId, 'nuphos')
+  const cliToken = c.get('cliToken')
   const approved = await approveConnectorChange(c, conversation, requestId, answer.data.choices)
 
   await answerWithSameScreen({
     conversation,
     requestId,
     answer: answer.data,
-    actor: { id: userId, displayName: sender.displayName, avatarURL: sender.avatarURL },
+    actor: {
+      id: userId,
+      displayName: sender.displayName,
+      avatarURL: sender.avatarURL,
+      ...(cliToken ? { sent: { cliTokenId: cliToken.id } } : {}),
+    },
     teamId: conversation.teamId,
   }).catch(async (err: unknown) => {
     if (approved) await revokeConnectorChange(requestId)

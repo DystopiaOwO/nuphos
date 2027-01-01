@@ -9,12 +9,50 @@ in regular use does not end on its own), and ends at once when revoked.
 
 - `GET /auth/sessions` lists the account's sessions (`current` marks the caller).
 - `DELETE /auth/sessions/:id` ends one; `current` signs this client out.
-- `DELETE /auth/sessions` signs out every other device.
+- `DELETE /auth/sessions` signs out every other device, and disconnects every
+  app connected through MCP sign-in (`GET /auth/mcp-connections`).
 
-These need a sign-in session. A CLI token or an agent run token has none and
-gets a `403`. A sign-in from before sessions existed is no longer accepted at
-all: every request with it gets `401 unauthorized`, and the user has to sign in
-again.
+These need a sign-in session. A CLI token has none and gets a `403`. A sign-in
+from before sessions existed is no longer accepted at all: every request with it
+gets `401 unauthorized`, and the user has to sign in again.
+
+## Sign-in regions
+
+On a deployment with `SIGN_IN_REGIONS_TEAM_ID` set, the backend counts new and active
+users per UTC day and **sign-in region**: the country on the last-used
+session that has one. It is where a sign-in came from, not where a person lives, and a
+VPN changes it. Each finished day is counted once, three to four hours after it ends, and stored in
+`sign_in_region_days` as counts only, so signing out later changes nothing. The wait
+is for queued messages, which are stored when their turn starts; one stored later than
+that does not count.
+
+A day that was missed, because the backend was down or the feature is new, is filled in
+if it is among the last 14 finished days; a stored day is never changed. Such a day is
+less exact: people whose sessions are gone by then count as `unknown`, and messages
+deleted since then do not count. Older days are absent. A day
+that fails is tried again every hour and holds up no other.
+
+One replica counts, one day at a time. It reads `agent_messages` an hour of messages at
+a time through the `_id` index, and rests between reads for as long as each one took, so
+it needs no index of its own.
+
+- A new user's account was created that day. An active user sent a message in
+  a Nuphos app that day. Messages from agents, triggers, other chat apps, MCP clients
+  and CLI tokens do not count, nor do imported ones. MCP messages from before the
+  release that added these counts carry no mark and do count, unless a CLI token sent them.
+- Accounts with usage data off on any installation, and deleted ones, are left
+  out before anything is stored.
+- `unknown` is everyone without a country, which is everybody unless
+  `CLIENT_IP_SOURCE=cloudflare`. Every counted day has this row, even at 0.
+- Counts are exact, however small, and a count of 1 can point to a person. A
+  dashboard panel shows its author's data to everyone who can open that dashboard,
+  so put these counts only on a dashboard whose viewers may see them.
+
+`GET /teams/:teamId/sign-in-regions?days=90` returns
+`{ rows: [{ date, country, newUsers, activeUsers }] }` to administrators of the
+team in `SIGN_IN_REGIONS_TEAM_ID`, and to their dashboard panels. The setting gives
+that team nothing else, and the admin team (`ATLAS_ADMIN_TEAM_ID`) does not get the
+counts from its own setting. Unset, nothing is counted and everyone gets a `403`.
 
 ## Two-factor authentication
 
@@ -35,12 +73,14 @@ With it on, every sign-in path ends in `401 mfa_required` instead of a session.
 `error.details.mfaToken` is a single-use challenge valid for five minutes; send
 it with a code to `POST /auth/mfa/verify` for the usual `{ token, user }`. An
 app that predates this shows the error message, which asks the user to update.
+The browser sign-in under `/auth/social` asks for the code on its own page
+instead, which posts it to `POST /auth/social/mfa`.
 
 An authenticator code is accepted once (the last accepted time step is kept),
 a recovery code is spent when used. Every attempt is counted before its code
 is checked, so parallel guesses share one budget: after ten attempts within 15
-minutes without a right code, code entry is locked for the rest of that window. Turning it on or off and
-using a recovery code send an email, best effort.
+minutes without a right code, code entry is locked for the rest of that window. Turning it on or off,
+using a recovery code and adding a passkey send an email, best effort.
 
 Someone who lost both the authenticator and the recovery codes contacts
 support. Once support confirms who is asking, an admin calls
@@ -76,13 +116,17 @@ An action that needs a recent check answers `403 reauth_required` otherwise;
 `error.details.method` is `mfa` (ask for a code, call `/auth/mfa/reauth`, then
 retry) or `sign_in` (the account has no MFA, so sign in again).
 
-For an account with MFA on, these need a recent check (`isStepUpRoute` in
-`lib/identity/step-up.ts`): connecting or changing a tool or cloud credential
+For an account with MFA on, these need a recent check (`STEP_UP_ROUTES` in
+`lib/identity/step-up.ts`): connecting or changing a tool, chat app or cloud credential
 (including starting its OAuth flow and completing a connector or personal
 credential), creating a CLI token, approving a device sign-in, creating a device
-join token, deleting a team, changing a member's role, transferring ownership and
-deleting the account. CLI tokens and agent runs are exempt: minting one already
-took a check, and they cannot answer a prompt.
+join token, inviting a member, turning email-domain joining on or off, approving a Vault device, giving a device the team
+key, setting the team key's recovery code, deleting a team, changing a member's
+role, transferring ownership and deleting the account.
+CLI tokens and agent runs are exempt: minting one already took a check, and they cannot answer a prompt. A terminal that holds a sign-in session (from the browser or Desktop) is asked: `vault approve`, `vault team approve` and `bots NAME --token` take the code and repeat the request. The two pages the server renders
+itself, the sign-in approval page (`/auth/social/device`) and the one-click MCP
+consent (`/oauth/authorize`), ask for the code in place and then finish what the
+person started.
 
 MFA is optional, and accounts without it are not asked, except to turn MFA on:
 `POST /auth/mfa/totp/setup` needs a sign-in in the last 10 minutes from every
@@ -102,8 +146,9 @@ other live sessions (each used in the last 30 days, the longest a session sits u
 City and country only describe the sign-in in the email.
 
 The email leads with what the server saw, the time (UTC) and IP, then the
-approximate location and device as hints, and says how to sign that device out
-and reset the password. Sending is best effort and never blocks the sign-in.
+approximate location and device as hints. It then says how to sign that device out, to
+turn on two-factor authentication if it is off, and to secure the email or social account
+used to sign in. Sending is best effort and never blocks the sign-in.
 
 The device name in any email is never the request's header text: `x-atlas-client`
 and `User-Agent` are whatever the caller sends, and the sign-in code endpoint is
@@ -146,12 +191,10 @@ window rather than dropping the cap, so an outage costs a replica its shared
 count and not the limit itself: each replica then allows 30 attempts per address
 per 15 minutes, and N replicas up to 30 x N between them.
 
-Email codes decide that last case the other way. An unreachable Redis leaves
-their send quota unavailable and they are sent anyway, logging
-`auth.email_otp.quota_unavailable`: a code that is never sent is a sign-in
-nobody can complete. A password attempt costs CPU rather than mail, and an
-unbounded stream of them is what makes the four-verification pool answer
-`429 login_busy` to legitimate users, so that path keeps its quota.
+Email code sends fall back the same way. An unreachable Redis logs
+`auth.email_otp.quota_unavailable` and the send is counted in the backend
+process, so codes within that window are still sent and an outage does not stop
+sign-in.
 
 A local dev stack (`NUPHOS_LOCAL_STACK`) is exempt from the process-local window:
 every account there signs in from one loopback address, so a window keyed on it

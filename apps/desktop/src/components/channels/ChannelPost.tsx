@@ -3,6 +3,7 @@ import { Inbox } from 'lucide-react'
 
 import { t } from '../../i18n'
 import { trustedAvatarURL } from '../../lib/avatarUrl'
+import { splitAtTables } from '../../lib/splitAtTables'
 import { AgentAvatar } from '../agent/AgentAvatar'
 import { MessageResponse } from '../agent/MessageResponse'
 import { linkMentions } from '../agent/panel/messageMentionText'
@@ -13,19 +14,24 @@ import { Avatar } from '../Avatar'
 import { AddReactionButton, ReactionChips } from '../reactions/MessageReactions'
 import { useReactionTarget } from '../reactions/useReactionTarget'
 
+import { AgentBubbles } from './AgentBubbles'
+import { postArtifacts } from './artifactsOfPost'
 import { ChannelFiles } from './ChannelFiles'
-import { isChannelRecord, speaksInChannel } from './channelSpeakers'
 import { textOf } from './channelReply'
+import { isChannelRecord, speaksInChannel } from './channelSpeakers'
 import { exactTime } from './chatTime'
 import { CreatedTriggersLine } from './CreatedTriggersLine'
 import { DecisionRecord } from './DecisionRecord'
 import { entityRefsOf, linkEntityRefs } from './entityRefParts'
 import { EntityTray } from './EntityRefs'
+import { PostArtifacts } from './PostArtifacts'
 import { channelFiles } from './postFiles'
 import { ReplyButton } from './ReplyButton'
+import { selectedIn } from './selectedIn'
+import { usePostRefs } from './usePostRefs'
 
-import type { OpenEntity } from './EntityRefs'
 import type { AgentMessageMention, AgentPersistedMessage } from '../../api'
+import type { OpenEntity } from './EntityRefs'
 import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 
 export type Links = {
@@ -40,7 +46,7 @@ export type Links = {
 }
 
 /**
- * One post: yours on the right in a bubble a shade apart, everyone else's on
+ * One post: yours on the right in the same bubble as in a Task, everyone else's on
  * the left in one filled bubble, agent or person alike. The first post of a run carries the avatar and name; an agent's open its Bot details.
  */
 export function ChannelMessage({
@@ -80,6 +86,7 @@ export function ChannelMessage({
   const text = textOf(message)
   const posted = channelFiles(message)
   const refs = links.onOpenEntity ? entityRefsOf(message) : []
+  const attached = usePostRefs(message, text, links.renderLink)
 
   // What Nuphos records in the chat (an answer, a new owner): a muted line, never a person's post.
   if (metadata && isChannelRecord(metadata.sender) && text) return <DecisionRecord text={text} />
@@ -89,25 +96,31 @@ export function ChannelMessage({
   const { sender } = metadata
   const agentId = sender.type === 'agent' ? sender.id : null
   const open = agentId ? () => onOpenBot(sender.id) : null
+  // People last, so a person keeps a name an agent shares.
+  const words = linkMentions(attached.link(linkEntityRefs(text)), [
+    ...(links.agentMentions ?? []),
+    ...(metadata.mentions ?? []),
+  ])
+  // An agent's table leaves the bubble and takes the reading width.
+  const segments = agentId ? splitAtTables(words) : []
+  const tabled = segments.some((segment) => segment.table)
   // A live visualization takes the column's full width, as wide as the longest
   // text bubble, instead of shrinking the bubble to its words.
-  const wide = Boolean(agentId) && hasVisualizeFence(text)
-  const body = (
+  const artifacts = agentId ? postArtifacts(message) : []
+  const wide = tabled || artifacts.length > 0 || (Boolean(agentId) && hasVisualizeFence(text))
+  const render = (markdown: string) => (
     <MessageResponse
       teamId={teamId}
       className="[&_p]:whitespace-pre-wrap"
       // An agent's ```nuphos-visualize runs live, as in its own conversation; a person's stays code.
       visualize={Boolean(agentId)}
-      renderLink={links.renderLink}
+      renderLink={attached.renderLink}
       onLinkClick={links.onLinkClick}
     >
-      {/* People last, so a person keeps a name an agent shares. */}
-      {linkMentions(linkEntityRefs(text), [
-        ...(links.agentMentions ?? []),
-        ...(metadata.mentions ?? []),
-      ])}
+      {markdown}
     </MessageResponse>
   )
+  const body = render(words)
 
   const mine = !agentId && sender.id === viewerId
   // A person's files show above their words and an agent's below, as in a conversation.
@@ -158,7 +171,7 @@ export function ChannelMessage({
   }
 
   if (mine)
-    return (
+    return attached.wrap(
       <div className="group/post flex w-full items-start justify-end gap-2.5 [container-type:inline-size]">
         {/* With text the button rides the bubble; this keeps its room in the row. */}
         {text ? room : actions}
@@ -169,7 +182,7 @@ export function ChannelMessage({
             <div className="relative max-w-full">
               <div
                 className={clsx(
-                  'user-message-bubble chat-bubble-mine max-w-full rounded-2xl rounded-tr-md px-3.5 py-2 break-words',
+                  'user-message-bubble max-w-full rounded-2xl rounded-tr-md px-3.5 py-2 break-words',
                   fresh && 't-bubble-in-mine',
                 )}
               >
@@ -192,7 +205,7 @@ export function ChannelMessage({
             />
           )}
         </div>
-      </div>
+      </div>,
     )
 
   const triggers = agentId && metadata.createdTriggers && (
@@ -203,7 +216,7 @@ export function ChannelMessage({
     />
   )
 
-  return (
+  return attached.wrap(
     <>
       <div className="group/post flex w-full items-start gap-2.5 [container-type:inline-size]">
         <div className="w-[33px] shrink-0">
@@ -253,20 +266,14 @@ export function ChannelMessage({
           {files}
           {text && (
             <div className={clsx('relative max-w-full', wide && 'w-full')}>
-              <div
-                className={clsx(
-                  'max-w-full rounded-2xl rounded-tl-md bg-state-selected px-3.5 py-2 break-words',
-                  wide && 'w-full',
-                  fresh && 't-bubble-in',
-                )}
-              >
-                {quote}
-                {body}
-              </div>
+              <AgentBubbles segments={segments} quote={quote} fresh={fresh} wide={wide}>
+                {tabled ? render : body}
+              </AgentBubbles>
               {actions}
             </div>
           )}
           {shown({ ...posted, uploads: [] })}
+          <PostArtifacts parts={artifacts} teamId={teamId} onOpen={links.onLinkClick} />
           {links.onOpenEntity && refs.length > 0 && (
             <EntityTray teamId={teamId} refs={refs} onOpen={links.onOpenEntity} />
           )}
@@ -276,23 +283,6 @@ export function ChannelMessage({
         {text ? room : actions}
       </div>
       {triggers}
-    </>
+    </>,
   )
-}
-
-/** The selected text, when part of the selection is inside `post`; one that only touches it is not. */
-function selectedIn(post: Element): string {
-  const selection = window.getSelection()
-
-  if (!selection || selection.isCollapsed) return ''
-  const selected = selection.getRangeAt(0)
-  const inPost = document.createRange()
-
-  inPost.selectNodeContents(post)
-  if (selected.compareBoundaryPoints(Range.START_TO_START, inPost) > 0)
-    inPost.setStart(selected.startContainer, selected.startOffset)
-  if (selected.compareBoundaryPoints(Range.END_TO_END, inPost) < 0)
-    inPost.setEnd(selected.endContainer, selected.endOffset)
-
-  return inPost.toString().trim() ? selection.toString() : ''
 }

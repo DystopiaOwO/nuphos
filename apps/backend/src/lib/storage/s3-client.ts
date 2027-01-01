@@ -10,6 +10,8 @@
 
 import { S3Client } from '@aws-sdk/client-s3'
 
+import type { S3ClientConfig } from '@aws-sdk/client-s3'
+
 export type S3StoreClientOptions = {
   region: string
   // Both or neither. Undefined ⇒ the SDK's default credential chain (env vars,
@@ -25,10 +27,27 @@ export type S3StoreClientOptions = {
   // (the SDK default, WHEN_SUPPORTED) for the journal sealer, which writes
   // through the SDK directly and wants its WORM objects checksummed.
   requestChecksumCalculation: 'WHEN_REQUIRED' | undefined
+  // How long a connection may take to open, or stay silent, before the attempt
+  // fails. Unset ⇒ the SDK default, which sets no limit.
+  idleTimeoutMs?: number
+  // Connections the client may hold at once. Unset ⇒ the SDK default of 50.
+  maxSockets?: number
+  // Unset ⇒ the SDK default: 3 tries with a jittered 100 ms backoff, which is
+  // over before a brief 502/503 is.
+  retryStrategy?: NonNullable<S3ClientConfig['retryStrategy']>
 }
 
 export function makeS3Client(opts: S3StoreClientOptions): S3Client {
-  const { region, accessKeyId, secretAccessKey, endpoint, requestChecksumCalculation } = opts
+  const {
+    region,
+    accessKeyId,
+    secretAccessKey,
+    endpoint,
+    requestChecksumCalculation,
+    idleTimeoutMs,
+    maxSockets,
+    retryStrategy,
+  } = opts
 
   return new S3Client({
     region,
@@ -41,5 +60,18 @@ export function makeS3Client(opts: S3StoreClientOptions): S3Client {
     // this undefined keeps the SDK default for callers that do not presign.
     ...(requestChecksumCalculation ? { requestChecksumCalculation } : {}),
     ...(endpoint ? { endpoint, forcePathStyle: true } : {}),
+    ...(retryStrategy ? { retryStrategy } : {}),
+    // Not `requestTimeout`: it stops counting at the response headers, so a body
+    // that stalls would still hang. These two also leave a slow transfer alone.
+    ...(idleTimeoutMs || maxSockets
+      ? {
+          requestHandler: {
+            ...(idleTimeoutMs
+              ? { connectionTimeout: idleTimeoutMs, socketTimeout: idleTimeoutMs }
+              : {}),
+            ...(maxSockets ? { httpAgent: { maxSockets }, httpsAgent: { maxSockets } } : {}),
+          },
+        }
+      : {}),
   })
 }

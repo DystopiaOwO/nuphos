@@ -11,6 +11,8 @@ export const AGENT_PROVIDERS = [
   'cursor',
   'codebuddy',
   'minimax',
+  'copilot',
+  'omp',
   'custom',
 ] as const
 
@@ -32,6 +34,8 @@ export const AGENT_PROVIDER: Record<
   cursor: { label: 'Cursor', account: 'Cursor', preview: true },
   codebuddy: { label: 'CodeBuddy', account: 'CodeBuddy', preview: true },
   minimax: { label: 'MiniMax Code', account: 'MiniMax', preview: true },
+  copilot: { label: 'GitHub Copilot', account: 'GitHub', preview: true },
+  omp: { label: 'Oh My Pi', account: 'a model provider', preview: true },
   custom: { label: 'Custom ACP', account: 'its own tools', preview: true },
 }
 
@@ -70,6 +74,8 @@ export type LocalRuntimeSummary = {
   signedIn: boolean | null
   /** Someone lost access since it was signed in; only a sign-in through Nuphos renews it. */
   signInEnded?: true
+  /** The provider refused its last turn's sign-in: read as signed out, though a message can try it. */
+  signInRefused?: true
   /** Why the runtime CLI failed its existing startup probe. */
   probeError?: string
   /** Who signed it in through Nuphos, and when, while it is signed in. */

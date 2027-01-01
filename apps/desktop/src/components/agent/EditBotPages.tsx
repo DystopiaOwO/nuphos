@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { t } from '../../i18n'
 import { botAvatarBackgroundColor } from '../../lib/botAvatarBackgrounds'
 import { botAvatarSrc } from '../../lib/botAvatars'
+import { isImeEnter } from '../../lib/imeEnter'
 import { AvatarPicker } from '../../views/settings/AvatarPicker'
 import { Field } from '../../views/settings/shared'
 import { inputClasses } from '../../views/settings/styles'
@@ -11,13 +12,11 @@ import { inputClasses } from '../../views/settings/styles'
 import { AgentAvatarGrid } from './AgentAvatarGrid'
 import { AvatarBackgroundPicker } from './AvatarBackgroundPicker'
 import { BotPersonaField } from './BotPersonaField'
-import { RuntimeSelector } from './panel/RuntimeSelector'
 import { PublicBotField } from './PublicBotField'
 import { TriggerRow } from './summary/TriggerRow'
 import { useTriggers } from './summary/useTriggers'
 
 import type { BotPersona, BotPersonaValue } from './BotPersonaField'
-import type { RuntimeControl } from './panel/RuntimeSelector'
 import type { BotAvatarBackground } from '../../lib/botAvatarBackgrounds'
 import type { BotAvatarFile } from '../../lib/botAvatars'
 import type { CSSProperties, ReactNode } from 'react'
@@ -46,8 +45,7 @@ export function GeneralPage({
   onUpload,
   isPublic,
   onPublicChange,
-  runtime,
-  persona,
+  saving = false,
 }: {
   name: string
   onNameChange: (name: string) => void
@@ -63,15 +61,8 @@ export function GeneralPage({
   /** Whether teammates may add the Bot to their chats; unknown until the directory is read. */
   isPublic?: boolean
   onPublicChange?: (isPublic: boolean) => void
-  /** The owner's control of where the Bot runs; its pick moves the Bot at once, not with Save. */
-  runtime?: RuntimeControl
-  /** The Bot's personality, read from its instructions; picking one rewrites them, Save keeps it. */
-  persona?: {
-    value: BotPersonaValue | null
-    onChange: (persona: BotPersona) => void
-    busy?: boolean
-    overBy?: Partial<Record<BotPersona, number>>
-  }
+  /** While the dialog saves, a paste no longer picks a photo. */
+  saving?: boolean
 }) {
   const [preview, setPreview] = useState<BotAvatarFile | null>(null)
   const shown = preview ?? avatar
@@ -86,7 +77,7 @@ export function GeneralPage({
           value={name}
           onChange={(event) => onNameChange(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault()
+            if (isImeEnter(event.nativeEvent)) event.preventDefault()
           }}
           className={inputClasses}
         />
@@ -101,7 +92,12 @@ export function GeneralPage({
             } as CSSProperties
           }
         >
-          <AvatarPicker src={shown ? botAvatarSrc(shown) : photo} name={name} onUpload={onUpload} />
+          <AvatarPicker
+            src={shown ? botAvatarSrc(shown) : photo}
+            name={name}
+            onUpload={onUpload}
+            paste={!saving}
+          />
         </div>
       </Group>
       <Group label={t('Character')}>
@@ -117,23 +113,6 @@ export function GeneralPage({
       {avatar && (
         <Group label={t('Background')}>
           <AvatarBackgroundPicker value={background} onChange={onBackgroundChange} start />
-        </Group>
-      )}
-      {persona && (
-        <BotPersonaField
-          value={persona.value}
-          onChange={persona.onChange}
-          disabled={persona.busy}
-          overBy={persona.overBy}
-          note={t('Saved with the rest, as its personality section in Advanced.')}
-        />
-      )}
-      {runtime?.onSelect && (
-        <Group
-          label={t('Runtime')}
-          hint={t('Where this Bot works. Moving it takes effect right away, without Save.')}
-        >
-          <RuntimeSelector {...runtime} asField />
         </Group>
       )}
       {onPublicChange && isPublic !== undefined && (
@@ -208,6 +187,7 @@ export function AdvancedPage({
   instructions,
   onInstructionsChange,
   onEditTrigger,
+  persona,
 }: {
   teamId: string
   sessionId: string
@@ -215,14 +195,30 @@ export function AdvancedPage({
   instructions: string
   onInstructionsChange: (instructions: string) => void
   onEditTrigger?: (message: string) => void
+  /** The Bot's personality, read from its instructions; picking one rewrites them, Save keeps it. */
+  persona?: {
+    value: BotPersonaValue | null
+    onChange: (persona: BotPersona) => void
+    busy?: boolean
+    overBy?: Partial<Record<BotPersona, number>>
+  }
 }) {
   return (
     <>
+      {persona && (
+        <BotPersonaField
+          value={persona.value}
+          onChange={persona.onChange}
+          disabled={persona.busy}
+          overBy={persona.overBy}
+        />
+      )}
       <Field
         label={t('Instructions')}
         hint={t('Markdown. {name} follows these from its next turn.', { name })}
       >
         <textarea
+          readOnly={persona?.busy}
           value={instructions}
           placeholder={t('Tell this Bot how to work…')}
           onChange={(event) => onInstructionsChange(event.target.value)}

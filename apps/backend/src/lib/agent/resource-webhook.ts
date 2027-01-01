@@ -2,10 +2,7 @@ import { createHash } from 'node:crypto'
 
 import { z } from 'zod'
 
-import { getInstallationToken } from '@/lib/byos/github'
 import { getGithubAppSlug } from '@/lib/byos/github-app-auth'
-import { GITHUB_API, githubFetch } from '@/lib/byos/github-http'
-import { logEvent } from '@/lib/observability'
 
 import { getConversationBySessionId } from './db'
 import { commitPullKeys } from './github-commit-pulls'
@@ -37,6 +34,7 @@ const payloadSchema = z.object({
       .optional(),
   }),
   action: z.string().max(100).optional(),
+  reason: z.string().max(100).optional(),
   sender: z.object({ type: z.string(), login: z.string() }).optional(),
   pull_request: pr
     .extend({
@@ -47,7 +45,7 @@ const payloadSchema = z.object({
       head: pullHead.optional(),
     })
     .optional(),
-  issue: pr.extend({ pull_request: z.unknown().optional() }).optional(),
+  issue: pr.extend({ state: z.string().optional() }).optional(),
   check_suite: z
     .object({ pull_requests: z.array(pr), status: z.string(), conclusion: z.string().nullable() })
     .optional(),
@@ -69,7 +67,7 @@ function ownEvent(body: Payload) {
 }
 
 /**
- * Only route PR-related events; ignore edits and intermediate CI churn.
+ * Only route PR and issue events; ignore edits and intermediate CI churn.
  * `commitPulls` are the PRs a status or a fork's check suite names only by commit.
  */
 export function githubResourceEvents(event: string, payload: unknown, commitPulls: string[] = []) {
@@ -81,7 +79,7 @@ export function githubResourceEvents(event: string, payload: unknown, commitPull
   const commitNumbers = commitPulls.map((key) => Number(key.split('/').pop()))
   let numbers: number[] = []
   let actor: { login: string; repository: string } | undefined
-  const summary = `GitHub ${event}.${action}.`
+  const summary = `GitHub ${event}.${action}${body.reason ? ' (' + body.reason + ')' : ''}.`
   // A CI event only wakes once the head's CI as a whole has settled.
   let ci = false
 
@@ -103,6 +101,9 @@ export function githubResourceEvents(event: string, payload: unknown, commitPull
     ['opened', 'reopened', 'closed', 'synchronize', 'ready_for_review'].includes(action)
   ) {
     if (body.pull_request) numbers = [body.pull_request.number]
+  } else if (event === 'pull_request' && action === 'dequeued' && body.reason !== 'MANUAL') {
+    // The merge queue kicked it out; one that merged is closed and has its own event.
+    if (body.pull_request?.state === 'open') numbers = [body.pull_request.number]
   } else if (event === 'pull_request_review' && ['submitted', 'dismissed'].includes(action)) {
     if (body.pull_request && body.sender?.type === 'Bot') {
       // Review Apps (council bots, Copilot) have no repository permission to check.
@@ -111,6 +112,8 @@ export function githubResourceEvents(event: string, payload: unknown, commitPull
       numbers = [body.pull_request.number]
       actor = { login: body.sender.login, repository: body.repository.full_name }
     }
+  } else if (event === 'issues' && ['assigned', 'closed', 'reopened'].includes(action)) {
+    if (body.issue) numbers = [body.issue.number]
   } else if (event === 'issue_comment' && action === 'created' && body.issue) {
     // A comment on a pull request or on an issue: only a linked one has a session to wake.
     // Bot comments stay out so bots replying to each other cannot loop a session.
@@ -154,7 +157,7 @@ export function githubStatusCommit(event: string, payload: unknown) {
 const PULL_STATE_ACTIONS = new Set(['closed', 'reopened', 'converted_to_draft', 'ready_for_review'])
 
 /**
- * The PR state a linked tag should show after an open, close or draft change.
+ * The state a linked PR or issue tag should show after an open, close or draft change.
  * Unlike wakeups this includes our own events: agents merge through the App,
  * and a tag that only refreshed on a wake would stay "open" after every such
  * merge.
@@ -162,8 +165,9 @@ const PULL_STATE_ACTIONS = new Set(['closed', 'reopened', 'converted_to_draft', 
 export function githubPullState(event: string, payload: unknown) {
   const parsed = payloadSchema.safeParse(payload)
 
-  if (event !== 'pull_request' || !parsed.success) return null
-  const { action, installation, repository, pull_request: pull } = parsed.data
+  if (!['pull_request', 'issues'].includes(event) || !parsed.success) return null
+  const { action, installation, repository, pull_request, issue } = parsed.data
+  const pull: Payload['pull_request'] = event === 'issues' ? issue : pull_request
 
   if (!pull?.state || !PULL_STATE_ACTIONS.has(action ?? '')) return null
 

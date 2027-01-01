@@ -106,10 +106,11 @@ mock.module('../agent/BotPersonaField', () => ({
     ),
 }))
 mock.module('../agent/useTeamDirectory', () => ({ useTeamDirectory: () => [] }))
-mock.module('../channels/BotImportDialog', () => ({ BotImportDialog: () => null }))
+mock.module('../channels/BotImportFlow', () => ({ BotImportFlow: () => null }))
 mock.module('../channels/BotTemplateDialog', () => ({ BotTemplateDialog: () => null }))
 mock.module('../../hooks/useCurrentUser', () => ({ useCurrentUser: () => ({ id: 'me' }) }))
 mock.module('../agent/TeammatePicker', () => ({ TeammatePicker: () => null }))
+mock.module('./PublicBotsDialog', () => ({ PublicBotsDialog: () => null }))
 mock.module('../Modal', () => ({
   Modal: ({ children, title }: { children: ReactNode; title: string }) =>
     createElement('div', { 'data-modal': title }, children),

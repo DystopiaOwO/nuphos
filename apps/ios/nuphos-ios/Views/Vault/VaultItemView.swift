@@ -28,6 +28,8 @@ struct VaultItemView: View {
                         .foregroundStyle(Theme.heading)
                     Button(revealed ? "Hide" : "Reveal") { revealed.toggle() }
                     Button("Copy") { copy(read.value) }
+                } else if let refusal = store.refusal(name) {
+                    Text(refusal).foregroundStyle(Theme.body)
                 } else if let error {
                     if !error.isEmpty { Text(error).foregroundStyle(.red) }
                     Button("Try again") { Task { await open() } }
@@ -58,7 +60,8 @@ struct VaultItemView: View {
                 ToolbarItem(placement: .primaryAction) { Button("Edit") { editing = true } }
             }
         }
-        .task { await open() }
+        // Opens by itself once the list says another device shared it with this phone.
+        .task(id: store.refusal(name)) { await open() }
         .onChange(of: scenePhase) { _, phase in
             // Face ID makes the scene inactive while it asks, so only the background closes the item.
             if phase == .background { read = nil; revealed = false; if !editing { dismiss() } }
@@ -88,6 +91,7 @@ struct VaultItemView: View {
 
     private func open() async {
         error = nil
+        guard store.refusal(name) == nil else { return }
         do { read = try await store.read(name) } catch VaultDeviceKey.Failure.cancelled { error = "" } catch { self.error = error.localizedDescription }
     }
 
@@ -148,7 +152,7 @@ struct VaultItemEditor: View {
             .navigationTitle(name ?? String(localized: "New item"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { CancelToolbarButton { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { Task { await save() } }
                         .disabled(busy || value.isEmpty || (name ?? newName).isEmpty)
