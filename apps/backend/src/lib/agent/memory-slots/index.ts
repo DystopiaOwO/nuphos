@@ -14,8 +14,10 @@ import { MongoServerError } from 'mongodb'
 import { config } from '@/config'
 import { logError, logEvent } from '@/lib/observability'
 
-import { nativeMemoryProvider } from './native'
+import { copyNativeBotMemories, nativeMemoryProvider } from './native'
 import { MEMORY_SPI_VERSION } from './types'
+
+export { copyNativeBotMemories as copyBotMemories }
 
 import type { MemoryAvailability, MemoryProvider } from './types'
 

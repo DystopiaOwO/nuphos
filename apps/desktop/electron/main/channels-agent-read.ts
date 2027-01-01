@@ -68,6 +68,8 @@ export const agentReadChannels = {
   'agent:resolveBotPersona': (_e: unknown, ...args: Parameters<typeof agent.resolveBotPersona>) =>
     agent.resolveBotPersona(...args),
   'agent:getBotFaces': (_e: unknown, teamId: string) => agent.getBotFaces(teamId),
+  'agent:rebirthBot': (_e: unknown, ...args: Parameters<typeof agent.rebirthBot>) =>
+    agent.rebirthBot(...args),
   'agent:setGroupPhoto': (
     _e: unknown,
     sessionId: string,

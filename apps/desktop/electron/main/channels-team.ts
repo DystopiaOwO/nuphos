@@ -104,6 +104,13 @@ export const teamChannels = {
     runtimeId: string,
     fallbackRuntimeId: string | null,
   ) => atlas.putRuntimeFallback(teamId, runtimeId, fallbackRuntimeId),
+  'atlas:getRuntimeDefaults': (_e: unknown, teamId: string) => atlas.getRuntimeDefaults(teamId),
+  'atlas:putRuntimeDefaults': (
+    _e: unknown,
+    teamId: string,
+    provider: string,
+    defaults: { model?: string; effort?: string; fast?: string },
+  ) => atlas.putRuntimeDefaults(teamId, provider, defaults),
   'atlas:getTeamActivity': (_e: unknown, teamId: string, range: string) =>
     atlas.getTeamActivity(teamId, range),
   'atlas:putHomeLayout': (

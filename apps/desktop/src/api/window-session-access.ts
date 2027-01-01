@@ -71,4 +71,17 @@ export type WindowSessionAccessApi = {
     teamId?: string,
   ): Promise<{ current: string | null; instructions?: string; overBy?: Record<string, number> }>
   agentGetBotFaces(teamId: string): Promise<{ faces: string[] }>
+  agentRebirthBot(
+    sessionId: string,
+    teamId?: string,
+  ): Promise<{
+    sessionId: string
+    title: string
+    avatar: string
+    avatarBackground?: string
+    public: boolean
+    archivedSessionId: string
+    copiedMemories: number
+    summaryCarriedOver: boolean
+  }>
 }

@@ -15,6 +15,7 @@ import { AvatarPicker } from './AvatarPicker'
 import { DangerZone } from './DangerZone'
 import { DataMigrationCard } from './DataMigrationCard'
 import { GoogleOAuthClientCard } from './GoogleOAuthClientCard'
+import { RuntimeDefaultsCard } from './RuntimeDefaultsCard'
 import { Field, SectionHeader } from './shared'
 import { inputClasses } from './styles'
 import { useAdminName } from './useAdminName'
@@ -161,6 +162,7 @@ export function GeneralSection({
 
           <AllowedEmailDomainCard team={team} userEmail={userEmail} onTeamUpdated={onTeamUpdated} />
           <AgentMemoryCard team={team} onTeamUpdated={onTeamUpdated} />
+          <RuntimeDefaultsCard team={team} />
           <GoogleOAuthClientCard key={team.id} team={team} />
 
           <DataMigrationCard team={team} />
